@@ -54,11 +54,11 @@ class DecoderLayer(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(d) for _ in range(3)])
         self.drop = nn.Dropout(cfg.dropout)
 
-    def forward(self, h, query_pos, memory, memory_pos):
+    def forward(self, h, query_pos, memory, memory_pos, memory_pad=None):
         qk = h + query_pos
         update = self.self_attn(qk, qk, h, need_weights=False)[0]  # 没有 causal mask
         h = self.norms[0](h + self.drop(update))
         update = self.cross_attn(h + query_pos, memory + memory_pos, memory,
-                                 need_weights=False)[0]
+                                 key_padding_mask=memory_pad, need_weights=False)[0]
         h = self.norms[1](h + self.drop(update))
         return self.norms[2](h + self.drop(self.ffn(h)))

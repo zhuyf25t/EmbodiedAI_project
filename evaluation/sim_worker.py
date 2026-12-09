@@ -1,4 +1,5 @@
 """One isolated MuJoCo environment records every evaluated control tick."""
+from collections import deque
 import traceback
 
 import cv2
@@ -9,8 +10,8 @@ from contracts import JointPositions
 from scene.env import TabletopEnv
 from scene.tasks import TASKS
 from scene.task_video import TaskVideo
-from .files import atomic_json
-from .images import resize_rgb
+from training.files import atomic_json
+from demos.images import resize_rgb
 
 
 def policy_input(obs, cameras, image_hw):
@@ -18,8 +19,30 @@ def policy_input(obs, cameras, image_hw):
     return rgb.transpose(0, 3, 1, 2), np.asarray(obs.state.values, np.float32)
 
 
-def run_episode(pipe, env, task, seed, image_hw, directory, limits):
+class ObservationHistory:
+    """Per-episode queue of consecutive processed ticks, independent of query cadence."""
+    def __init__(self, steps):
+        if type(steps) is not int or steps < 1:
+            raise ValueError("Invalid observation history length")
+        self.frames = deque(maxlen=steps)
+
+    def append(self, images, state):
+        self.frames.append((images, state))
+
+    def observation(self, task, prompt):
+        missing = self.frames.maxlen - len(self.frames)
+        frames = [self.frames[0]] * missing + list(self.frames)
+        images, states = zip(*frames, strict=True)
+        return dict(images=np.stack(images), state=np.stack(states),
+                    obs_pad=np.arange(len(frames)) < missing, task=task, prompt=prompt)
+
+
+def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=1, max_ticks=None):
     obs, judge = env.reset(seed=seed)
+    if max_ticks is not None:
+        env.tick_limit = max_ticks
+    history = ObservationHistory(n_obs_steps)
+    history.append(*policy_input(obs, env.camera_names, image_hw))
     trace = []
     partial = directory / f"seed-{seed}.partial.mp4"
     video = TaskVideo(partial, env.camera_names)
@@ -27,7 +50,7 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits):
         try:
             video.add(obs.images, f"{task} | seed {seed} | tick 0", judge)
             while not env.done:
-                pipe.send(("ok", (policy_input(obs, env.camera_names, image_hw), None)))
+                pipe.send(("ok", (history.observation(task, obs.prompt), None)))
                 command, targets = pipe.recv()
                 if command == "close":
                     return False
@@ -38,6 +61,7 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits):
                         raise FloatingPointError("Non-finite ACT joint target")
                     target = JointPositions(tuple(np.clip(predicted, *limits.T)))
                     obs, _, hit, timeout, judge = env.step(target)
+                    history.append(*policy_input(obs, env.camera_names, image_hw))
                     trace.append(dict(tick=obs.frame_no, action=target.values, **judge))
                     video.add(obs.images, f"{task} | seed {seed} | tick {obs.frame_no}", judge)
                     if hit or timeout:
@@ -66,7 +90,7 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits):
         partial.unlink(missing_ok=True)
 
 
-def run_worker(pipe, task, image_hw, directory):
+def run_worker(pipe, task, image_hw, directory, n_obs_steps=1, max_ticks=None):
     try:
         cv2.setNumThreads(1)
         with TabletopEnv(TASKS[task]) as env:
@@ -79,7 +103,7 @@ def run_worker(pipe, task, image_hw, directory):
                     break
                 if command != "reset":
                     raise ValueError(f"Expected reset, got {command}")
-                if not run_episode(pipe, env, task, seed, image_hw, directory, limits):
+                if not run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps, max_ticks):
                     break
     except (EOFError, BrokenPipeError):
         pass

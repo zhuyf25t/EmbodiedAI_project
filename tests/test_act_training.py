@@ -9,11 +9,14 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from act.data import sensors
-from act.files import atomic_json, file_digest
-from act.model import ACT, ModelConfig
-from act.train import datasets, inference_checkpoint, parse_args, run_epoch, save_checkpoint
 from contracts import SCENE_VERSION
+from demos.split import sensors
+from demos.windows import collate_windows
+from policies.act.policy import ACT, ModelConfig
+from training.checkpoint import inference_checkpoint, save_checkpoint
+from training.files import atomic_json, file_digest
+from training.train import parse_args
+from training.trainer import datasets, run_epoch
 
 
 def add_episode(batch, task, seed, manifest):
@@ -68,10 +71,11 @@ class ACTTrainingTest(unittest.TestCase):
         expected_mean = np.average([r["seed"]/10 for r in split["train"]], weights=[r["ticks"] for r in split["train"]])
         np.testing.assert_allclose(split["stats"]["action_mean"],expected_mean, atol=1e-7)
         self.assertEqual(train.stats,val.stats)
-        rgb, state, chunk, pad = train[train.ends[0]-1]
-        self.assertEqual((rgb.shape,state.shape), ((3,3,32,32),(12,)))
-        self.assertEqual(pad.tolist(),[False,True,True,True])
-        np.testing.assert_array_equal(chunk[1:],0)
+        sample = train[train.ends[0] - 1]
+        self.assertEqual(sample["images"].shape, (1, 3, 3, 32, 32))
+        self.assertEqual(sample["state"].shape, (1, 12))
+        self.assertEqual(sample["pad"].tolist(), [False, True, True, True])
+        np.testing.assert_array_equal(sample["action"][1:], 0)
         add_episode(self.batch, "sort", 7, self.manifest)
         same, reloaded, _ = datasets(self.batch, "sort", self.cfg, frozen=split)
         self.assertEqual(split,same)
@@ -84,7 +88,7 @@ class ACTTrainingTest(unittest.TestCase):
 
     def test_validation_has_repeatable_loss_and_checkpoint_can_infer(self):
         split, _, val = datasets(self.batch, "sort", self.cfg)
-        loader = DataLoader(val, batch_size=2)
+        loader = DataLoader(val, batch_size=2, collate_fn=collate_windows)
         model = ACT(self.cfg, pretrained=False)
         score = run_epoch(model, loader, torch.device("cpu"))
         self.assertEqual(score, run_epoch(model, loader, torch.device("cpu")))
@@ -98,9 +102,11 @@ class ACTTrainingTest(unittest.TestCase):
         restored = torch.load(path, weights_only=True, map_location="cpu")
         copy = ACT(ModelConfig(**restored["config"]), pretrained=False).eval()
         copy.load_state_dict(restored["model"])
-        images, states, _, _ = next(iter(loader))
+        sample = next(iter(loader))
         with torch.inference_mode():
-            torch.testing.assert_close(model(images,states)[0], copy(images,states)[0])
+            expected = model(sample["images"], sample["state"], obs_pad=sample["obs_pad"])[0]
+            actual = copy(sample["images"], sample["state"], obs_pad=sample["obs_pad"])[0]
+            torch.testing.assert_close(actual, expected)
 
     def test_two_required_cli_arguments(self):
         args = parse_args(["--out", "run02", "--task", "stack"])

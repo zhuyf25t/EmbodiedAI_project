@@ -3,8 +3,8 @@ import unittest
 
 import torch
 
-from act.eval import summary
-from act.model import ACT, ModelConfig, objective
+from evaluation.metrics import summary
+from policies.act.policy import ACT, ModelConfig, objective
 
 
 class ACTContractTest(unittest.TestCase):

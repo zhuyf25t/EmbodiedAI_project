@@ -2,11 +2,13 @@
 
 右臂抬红块（Lift）、右臂把红块叠到绿块上（Stack）、双臂分拣（Sort）。三个任务共用一张桌子、两台 SO-101 和一套 10 Hz 控制接口。VISTA 根据相机画面和手臂状态操作，采集器保存每拍的观测与关节目标，并把成功示范导出为 HDF5。ACT 从这些示范学习，每个任务独立训练一份策略。
 
+已有 VISTA 批次可直接从 `data/<批次名>/` 读取。`demos/` 负责准备训练样本，`policies/` 定义策略，`training/` 负责训练，`evaluation/` 在 MuJoCo 中做闭环评估。当前已接入 ACT，后续计划在同一批示范上加入 Diffusion Policy（DP）和 Flow Matching（FM），按任务比较三种策略。
+
 ## 用 Stack 跑通采集、训练和闭环评估
 
 以下命令从仓库根目录运行。示例把数据批次命名为 `stack_demo`，把训练实验命名为 `stack_v1`。已有 `data/run01/` 时，可以直接从第 2 步开始，将 `--data` 改成 `data/run01`。
 
-**1. 用 VISTA 录制示范。** 安装 Python 3.11 和采集依赖。在新环境中将仓库根目录的 `env.local` 复制为 `.env`，在启用的服务商配置下填写 API key。已有可用的 `.env` 时直接沿用。VISTA 读取 `.env`，同名环境变量优先。
+**1. 用 VISTA 录制示范。** 安装 Python 3.11 和采集依赖。在新环境中将仓库根目录的 `.env.example` 复制为 `.env`，在启用的服务商配置下填写 API key。已有可用的 `.env` 时直接沿用。VISTA 读取 `.env`，同名环境变量优先。
 
 ```bash
 python -m pip install -r requirements.txt
@@ -18,9 +20,9 @@ python run_collect.py --out stack_demo --task stack --seed 0 --episodes 10 --thr
 **2. 在 GPU 上训练。** 将项目代码和整个 `data/stack_demo/` 复制到训练机，保留清单与 HDF5 的相对路径。安装与该机 CUDA 环境匹配的 PyTorch、torchvision 和项目依赖，确认下面的 CUDA 检查返回 `True`。
 
 ```bash
-python -m pip install -r requirements-act.txt
+python -m pip install -r requirements-train.txt
 python -c "import torch; print(torch.cuda.is_available())"
-python -m act.train --data data/stack_demo --out stack_v1 --task stack
+python -m training.train --policy act --data data/stack_demo --out stack_v1 --task stack
 ```
 
 训练读取清单中有导出记录的成功局。每轮保存离线指标，验证集上 `L1 + 10 × KL` 最低的权重写入 `output/act/stack_v1/stack/best.pt`。`last.pt` 用于恢复同一次训练。日后扩充示范再训时，保留 `--data` 指向扩充后的批次，另取实验名（例如 `--out stack_v2`），即可把新旧示范一起重新划分为训练集和验证集。
@@ -28,7 +30,7 @@ python -m act.train --data data/stack_demo --out stack_v1 --task stack
 **3. 让 ACT 独立操作机械臂。** 在有 MuJoCo、训练依赖和上述权重的机器上运行。Linux 无窗口 GPU 渲染可设置 `MUJOCO_GL=egl`。
 
 ```bash
-python -m pip install -r requirements.txt -r requirements-act.txt
+python -m pip install -r requirements.txt -r requirements-train.txt
 python -m evaluation.rollout --out stack_v1 --task stack --seed 1000 --episodes 100 --threads 10
 ```
 
@@ -73,7 +75,7 @@ Stack 和 Sort 都要求上述条件以及低线速度、低角速度连续满�
 
 ## 用 VISTA 录制
 
-`env.local` 是可共享的配置模板，保留服务地址、模型和推理档位，所有 API key 均留空。模板默认启用 DeepSeek，复制为 `.env` 后填写启用的 `OPENAI_API_KEY` 即可。也可以使用 `.env.example` 中的 `DEEPSEEK_API_KEY` 简写。使用官方 DeepSeek 时默认开启思考，`OPENAI_REASONING_EFFORT=low` 指定低推理强度。切换到 OpenAI SOL 时启用对应配置组，填写该组的密钥。SOL 通过 Responses API 接收多相机图像和工具回执。
+`.env.example` 包含 DeepSeek、OpenAI 和 GLM 三组配置。默认启用 DeepSeek，复制为 `.env` 后填写 `OPENAI_API_KEY` 即可，也可以填写 `DEEPSEEK_API_KEY`。使用官方 DeepSeek 时默认开启思考，`OPENAI_REASONING_EFFORT=low` 指定低推理强度。切换服务商时，注释掉当前配置组，启用目标组并填写其密钥。OpenAI SOL 通过 Responses API 接收多相机图像和工具回执。
 
 ```bash
 # 新建具名批次。三个任务各规划 seed 0–9，共用 10 个 worker
@@ -170,11 +172,11 @@ Stack 的 `mark_span` 只对 VISTA 选择的四个毫米边界取中点。
 从仓库根目录运行。`--out run01 --task lift` 读取 `data/run01/manifest.json` 和 `data/run01/lift/`，权重写入 `output/act/run01/lift/`。换一个任务名，就会在同一实验下独立训练该任务的权重。
 
 ```bash
-python -m pip install -r requirements-act.txt
+python -m pip install -r requirements-train.txt
 python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
-python -m act.train --out run01 --task lift
-python -m act.train --out run01 --task stack
-python -m act.train --out run01 --task sort
+python -m training.train --policy act --out run01 --task lift
+python -m training.train --policy act --out run01 --task stack
+python -m training.train --policy act --out run01 --task sort
 ```
 
 训练需要 CUDA 版 PyTorch 和匹配的 torchvision，第二条命令应输出 `True`。初次训练使用 torchvision 的 ImageNet ResNet-18 权重，空缓存的机器首次启动时需要能下载权重。租用 GPU 时携带项目代码及完整的 `data/run01/` 即可。
@@ -187,12 +189,25 @@ python -m act.train --out run01 --task sort
 | `--resume` | 从同名任务实验的 `last.pt` 续训。实验目录已存在时，新训练需要另取名字。 |
 
 ```bash
-python -m act.train --out run01 --task lift --resume --epochs 150
+python -m training.train --policy act --out run01 --task lift --resume --epochs 150
 ```
 
 模型使用共享的 ResNet-18 逐相机编码图像，将实测关节状态和 CVAE 潜变量送入 Transformer，一次预测 32 拍关节目标。Lift 和 Stack 用两路相机、6 维目标；Sort 用三路相机、按左臂再右臂排列的 12 维目标。每局的回位拍也参与监督。
 
-**Stack 的前视图裁剪实验。** 上述正式命令把整张腕部图和整张固定相机图分别缩放为 320×240 输入 ACT。A800 上另测过一种预处理：在固定相机原图（640×480，左上角为原点）中选取横坐标 `[0, 352)`、纵坐标 `[48, 352)` 的矩形。实际代码在已经缩小的图上取 `x=[0,176)`、`y=[24,176)`，再用双线性插值拉伸回 320×240。腕部图仍使用整幅画面。训练和推理使用同一裁剪，VISTA、HDF5 和回放视频均保留原图。这个固定取景框让桌面操作区在模型输入中占更大比例，不依赖方块的真值位置。该预处理和开合爪附近帧的加权采样目前只用于实验脚本，仓库默认的 Stack 命令仍使用整张前视图和均匀采样。
+**全图与均匀采样。** 三项任务的每路 640×480 RGB 都整幅缩放到 320×240。每个 epoch 均匀打乱训练控制拍，每拍作为起点一次，动作块沿原始时间轴连续取出。中期 Stack 实验用过前视裁剪和开合爪附近加权采样，历史成绩随原配方保存在中期材料中。正式评估入口会拒绝标有 `crop-front` 的权重。复用中期 Stack 的 186/20 整局划分，从头训练全图模型可运行：
+
+```bash
+python -m training.train --policy act --task stack --data data/run01 --out stack_standard --epochs 50 --split-from output/success/run01-220-fresh50/stack/training_data.json
+```
+
+`--config` 默认读取 `configs/act.yaml`。默认看当前一拍，预测 32 拍，执行前 8 拍。`model.n_obs_steps` 控制相邻帧历史长度，`execution_horizon` 控制重新观测前的执行步数。每个样本带任务名和原始指令，当前 ACT 的输入是图像和关节状态。运行目录的 `recipe.json`、`training_data.json` 和权重记录实际配置、划分、归一化及部署协议。
+
+在 Python 脚本或 notebook 中读取示范、构建 ACT 模型时，使用以下导入路径。
+
+```python
+from demos.vista_hdf5 import Demonstrations
+from policies.act.policy import ACT, ModelConfig
+```
 
 每次新训练从已成功导出的示范中按**整局**留约 20% 验证。按 seed 排序后分段固定抽样，让验证集覆盖较早和较晚采集的局。训练集单独计算关节状态与动作的归一化统计。动作片段到本局末尾即填充，填充位置不计入 L1。每轮在留出集上计算 `L1 + 10 × KL`，固定验证的潜变量抽样，按最低验证损失选 `best.pt`，平分取较早轮次。真实执行时潜变量取零。任务成功率须另做闭环评估。[ACT 原论文与示意图](https://tonyzhaozh.github.io/aloha/) · [作者的损失实现](https://github.com/tonyzhaozh/act/blob/main/policy.py)
 
@@ -203,7 +218,7 @@ python -m act.train --out run01 --task lift --resume --epochs 150
 在 MuJoCo 里从随机初姿闭环执行 ACT，并为每个测试 seed 保存同步相机录像。准备好 `output/act/run01/lift/best.pt`，从项目根目录运行。独立的评估机器只需要项目代码、依赖和该权重。无窗口 Linux 可先设置 `MUJOCO_GL=egl`。
 
 ```bash
-python -m pip install -r requirements-act.txt -r requirements.txt
+python -m pip install -r requirements-train.txt -r requirements.txt
 python -m evaluation.rollout --out run01 --task lift
 ```
 
@@ -213,30 +228,59 @@ python -m evaluation.rollout --out run01 --task lift
 
 每次评估都在 `output/eval/<out>/<task>/seeds-<首>-<尾>-<唯一编号>/` 新建目录。每局保存 `seed-1000-success.mp4` 或 `seed-1000-failure.mp4` 和对应的 `seed-1000.json`，后者含实际关节目标与逐拍裁判结果。录像从初始帧录到终态，帧数等于控制拍数加一。全部 seed 完成后才写 `summary.json`，给出成功数、总局数、成功率、逐局结果、录像文件名和权重 SHA-256。中断时已完成的局保留在本次评估目录。
 
+要与中期的时限比较，可在同一次评估中指定 `--max-ticks 2000`。`summary.json` 的 `success_by_tick` 列出累计成功数发生变化的拍数，分母包含所有测试 seed。比较两次相同任务、相同时限、相同 seed 的结果：
+
+```bash
+python -m evaluation.metrics path/to/first/summary.json path/to/second/summary.json
+```
+
 ## 仓库文件
 
 ```text
-env.local               无密钥的多服务商配置模板，运行时复制为 .env
-.env.example            .gitignore            README.md
-requirements.txt        contracts.py          run_collect.py
+.env.example            多服务商配置模板，运行时复制为 .env
+requirements.txt        采集与 MuJoCo 仿真依赖
+requirements-train.txt  策略训练依赖
+contracts.py            观测、关节目标及控制频率等公共约定
+run_collect.py          VISTA 示范采集入口
 control/                SO-101 接口、MuJoCo 执行器、动作、夹持与稳定性判定
 scene/                  桌面与相机、Lift / Stack / Sort、GUI、自检与回放
   tasks.py              采集与闭环评估共用的任务注册表
   assets/so101/         XML、两张方块贴图、18 个模型网格、来源与许可
 brains/vista/           决策图、模型适配、工具、经验与文件锁
   prompts/              lift.txt、stack.txt、sort.txt
-act/                    数据、模型、离线训练与验证、并行推理与仿真 worker
-evaluation/rollout.py   从 best.pt 运行闭环测试并逐局录像
-requirements-act.txt    GPU 训练依赖
+demos/                  HDF5 校验、整局划分、全图缩放、归一化、相邻拍窗口与均匀采样
+policies/
+  base.py               策略的训练损失与动作块预测接口
+  registry.py           按策略名查找模型与配置类
+  act/                  ACT 模型及 Transformer 层
+training/
+  train.py              训练命令入口
+  trainer.py            训练循环、验证与断点续训
+  checkpoint.py         权重保存、加载与部署协议校验
+configs/act.yaml        全图 ACT 的训练和执行配置
+evaluation/
+  rollout.py            闭环评估命令入口
+  runner.py             调度仿真进程与批量策略推理
+  sim_worker.py         逐拍执行动作、调用裁判并录制单局
+  metrics.py            成功率曲线与同一组 seed 的配对比较
 collection/
   batch.py              具名批次、seed、尝试记录与调度规则
   recorder.py           逐拍记录和 HDF5 发布
 tests/
+  golden/               离线基线检查脚本及在 9fcaf32 上生成的三项任务参考结果
   test_collection_batch.py
   test_tabletop_tasks.py
   test_act_contract.py
   test_act_training.py
   test_act_rollout.py
+  test_policy_pipeline.py
 ```
 
 运行 `python -m unittest discover -s tests -p "test_collection_batch.py"` 可以在临时目录、使用离线模型验证续录、扩容、补录和导出。运行 `python -m unittest discover -s tests -p "test_tabletop_tasks.py"` 可验证场景和控制边界。安装两份依赖后，`python -m unittest discover -s tests -v` 可运行完整测试，含真实 MuJoCo 环境的多进程评估与逐帧视频校验。实际数据、权重、在线日志及 API 密钥均保存在本地。
+
+
+在保存有 run01 和中期权重的本机，从仓库根目录运行以下基线检查。运行需要 CPU 版 PyTorch、MuJoCo、Git 及本机进程管道权限。
+
+- `python -m tests.golden.check` 在生成参考结果的软件与渲染环境中，复核固定原语、样本及全图关节目标。
+- `python -m tests.golden.training` 用真实 Lift 示范的小子集比较两轮 CPU 优化的训练和验证指标。
+- `python -m tests.golden.rollouts` 从 Git 读取 9fcaf32，用测试 seed 1000–1002 比较旧版和当前版的完整逐拍动作及裁判。Lift、Sort 用中期全图权重，Stack 用固定初始化的全图模型。

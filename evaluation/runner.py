@@ -8,11 +8,12 @@ EXECUTION_HORIZON = 8
 
 
 class SimPool(AbstractContextManager):
-    def __init__(self, workers, image_hw, task, directory):
+    def __init__(self, workers, image_hw, task, directory, *, n_obs_steps=1, max_ticks=None):
         if workers < 1:
             raise ValueError("workers must be positive")
         self.workers, self.image_hw = workers, image_hw
         self.task, self.directory = task, directory
+        self.n_obs_steps, self.max_ticks = n_obs_steps, max_ticks
         self.slots = []
 
     def __enter__(self):
@@ -21,7 +22,8 @@ class SimPool(AbstractContextManager):
         try:
             for _ in range(self.workers):
                 parent, child = ctx.Pipe()
-                proc = ctx.Process(target=run_worker, args=(child, self.task, self.image_hw, self.directory))
+                args = (child, self.task, self.image_hw, self.directory, self.n_obs_steps, self.max_ticks)
+                proc = ctx.Process(target=run_worker, args=args)
                 proc.start()
                 child.close()
                 self.slots.append((parent, proc))
@@ -44,14 +46,13 @@ class SimPool(AbstractContextManager):
                 proc.join()
         self.slots.clear()
 
-    def evaluate(self, model, stats, seeds, device, horizon=EXECUTION_HORIZON):
+    def evaluate(self, model, seeds, device, horizon=EXECUTION_HORIZON):
         import torch
 
         seeds = list(seeds)
         if not seeds or len(set(seeds)) != len(seeds):
             raise ValueError("Evaluation needs distinct seeds")
         model.eval()
-        norms = {k: torch.as_tensor(v, device=device) for k, v in stats.items()}
         results = []
         upcoming = iter(seeds)
         active = {}
@@ -85,21 +86,18 @@ class SimPool(AbstractContextManager):
                         del active[slot]
                         assign(slot)
                 if inputs:
-                    images, states = zip(*inputs.values(), strict=True)
-                    images = torch.as_tensor(np.stack(images), device=device)
-                    states = torch.as_tensor(np.stack(states), device=device)
-                    states = (states - norms["state_mean"]) / norms["state_std"]
-                    chunk, _, _ = model(images, states)
-                    targets = chunk[:, :horizon] * norms["action_std"] + norms["action_mean"]
+                    observations = list(inputs.values())
+                    batch = {k: torch.as_tensor(np.stack([obs[k] for obs in observations]), device=device)
+                             for k in ("images", "state", "obs_pad")}
+                    for k in ("task", "prompt"):
+                        batch[k] = [obs[k] for obs in observations]
+                    chunk = model.predict_chunk(batch)
+                    if chunk.shape != (len(observations), model.cfg.chunk_size, model.cfg.state_dim):
+                        raise ValueError("Policy returned an invalid joint-target chunk")
+                    targets = chunk[:, :horizon]
                     for slot, target in zip(inputs, targets.cpu().numpy(), strict=True):
                         self.slots[slot][0].send(("advance", target))
         by_seed = {e["seed"]: e for e in results}
         if len(results) != len(seeds) or set(by_seed) != set(seeds):
             raise RuntimeError("Incomplete evaluation")
         return [by_seed[s] for s in seeds]
-
-
-def summary(episodes):
-    successes = sum(e["success"] for e in episodes)
-    return dict(successes=successes, total=len(episodes), success_rate=successes / len(episodes),
-                episodes=[{k: v for k, v in e.items() if k != "trace"} for e in episodes])

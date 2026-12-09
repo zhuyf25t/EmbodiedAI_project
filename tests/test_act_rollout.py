@@ -12,11 +12,11 @@ from pathlib import Path
 import imageio_ffmpeg
 import torch
 
-from act.data import sensors
-from act.model import ACT, ModelConfig
-from act.train import inference_checkpoint
 from contracts import CONTROL_HZ, SCENE_VERSION
-from evaluation.rollout import parse_args, validate_checkpoint
+from demos.split import sensors
+from evaluation.rollout import parse_args
+from policies.act.policy import ACT, ModelConfig
+from training.checkpoint import inference_checkpoint, validate_checkpoint
 
 
 def fixture(task):
