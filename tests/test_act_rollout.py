@@ -36,6 +36,7 @@ class RolloutTest(unittest.TestCase):
     def test_defaults_and_independent_test_seeds(self):
         args = parse_args(["--out", "run01", "--task", "sort"])
         self.assertEqual((args.seed, args.seed + args.episodes - 1, args.episodes, args.workers), (1000, 1099, 100, 10))
+        self.assertEqual(args.max_ticks, 1000)
         saved = fixture("sort")
         self.assertEqual(validate_checkpoint(saved, "sort", range(1000, 1100)).state_dim, 12)
         for seed in (0, 3):
@@ -65,7 +66,7 @@ class RolloutTest(unittest.TestCase):
                     path.parent.mkdir(parents=True)
                     torch.save(inference_checkpoint(saved), path)
                     cmd = [sys.executable, "-m", "evaluation.rollout", "--out", "smoke", "--task", task,
-                           "--episodes", str(count), "--threads", "2"]
+                           "--episodes", str(count), "--threads", "2", "--max-ticks", str(cap)]
                     run = subprocess.run(cmd, cwd=root, env=env, capture_output=True, encoding="utf8", errors="replace", timeout=480)
                     self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
                     folder, = (root / "output/eval/smoke" / task).iterdir()
@@ -99,7 +100,7 @@ class RolloutTest(unittest.TestCase):
                         broken = subprocess.run(cmd[:cmd.index("--episodes")] + ["--episodes", "1"], cwd=root,
                                                 env=env, capture_output=True, encoding="utf8", errors="replace", timeout=90)
                         self.assertNotEqual(broken.returncode, 0)
-                        self.assertIn("Non-finite ACT joint target", broken.stderr)
+                        self.assertIn("Non-finite policy joint target", broken.stderr)
                         other, = (d for d in folder.parent.iterdir() if d != folder)
                         self.assertFalse(list(other.glob("*.mp4")))
                         self.assertFalse((other / "summary.json").exists())

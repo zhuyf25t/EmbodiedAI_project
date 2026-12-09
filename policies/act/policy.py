@@ -3,11 +3,10 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
-from torchvision.models import ResNet18_Weights, resnet18
-from torchvision.ops.misc import FrozenBatchNorm2d
+from policies.encoder import camera_backbone, camera_tokens, history_tokens, sine_1d
 
 from policies.base import Policy
-from .transformer import DecoderLayer, EncoderLayer, sine_1d, sine_2d
+from .transformer import DecoderLayer, EncoderLayer
 
 KL_WEIGHT = 10.0
 
@@ -38,9 +37,7 @@ class ACT(Policy):
         super().__init__()
         self.cfg = cfg
         d = cfg.hidden_dim
-        weights = ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
-        resnet = resnet18(weights=weights, norm_layer=FrozenBatchNorm2d)
-        self.backbone = nn.Sequential(*list(resnet.children())[:-2])
+        self.backbone = camera_backbone(pretrained)
         self.visual_projection = nn.Conv2d(512, d, 1)
         self.state_projection = nn.Linear(cfg.state_dim, d)
         self.latent_projection = nn.Linear(cfg.latent_dim, d)
@@ -119,12 +116,8 @@ class ACT(Policy):
             noise = torch.randn(mean.shape, device=mean.device, dtype=mean.dtype, generator=generator)
             z = mean + noise * (0.5 * logvar).exp()
 
-        pixels = (images.float() / 255.0 - self.rgb_mean) / self.rgb_std
-        visual = self.visual_projection(self.backbone(pixels.flatten(0, 2)))
-        _, d, h, w = visual.shape
-        visual = visual.flatten(2).transpose(1, 2).reshape(b, n, -1, d)
-        spatial = sine_2d(h, w, d, state.device)
-        image_pos = (spatial[None] + self.camera_pos.weight[:, None] + self.type_pos.weight[2]).reshape(-1, d)
+        visual, image_pos = camera_tokens(images, self.rgb_mean, self.rgb_std, self.backbone,
+                                          self.visual_projection, self.camera_pos.weight, self.type_pos.weight[2])
         if n == 1:
             pos = torch.cat((self.type_pos.weight[None, :2], image_pos[None]), dim=1)
             memory = torch.cat((self.state_projection(current)[:, None], self.latent_projection(z)[:, None],
@@ -132,15 +125,12 @@ class ACT(Policy):
             history_mask = None
         else:
             # Each observation supplies one measured-state token plus all camera tokens.
-            observed = torch.cat((self.state_projection(state)[:, :, None], visual), dim=2)
-            positions = torch.cat((self.type_pos.weight[0:1], image_pos))[None].expand(n, -1, -1)
-            positions = positions + sine_1d(torch.arange(n, device=state.device), d)[:, None]
-            memory = torch.cat((self.latent_projection(z)[:, None], observed.flatten(1, 2)), dim=1)
-            pos = torch.cat((self.type_pos.weight[1:2], positions.flatten(0, 1)))[None].expand(b, -1, -1)
-            history_mask = None
-            if obs_pad is not None:
-                history_mask = torch.cat((obs_pad.new_zeros(b, 1),
-                                          obs_pad.repeat_interleave(observed.size(2), dim=1)), dim=1)
+            observed, positions, history_mask = history_tokens(self.state_projection(state), visual, image_pos,
+                                                               obs_pad, self.type_pos.weight[0:1])
+            memory = torch.cat((self.latent_projection(z)[:, None], observed), dim=1)
+            pos = torch.cat((self.type_pos.weight[1:2], positions))[None].expand(b, -1, -1)
+            if history_mask is not None:
+                history_mask = torch.cat((history_mask.new_zeros(b, 1), history_mask), dim=1)
         for layer in self.encoder:
             memory = layer(memory, pos, history_mask)
         queries = self.queries.weight[None].expand(b, -1, -1)

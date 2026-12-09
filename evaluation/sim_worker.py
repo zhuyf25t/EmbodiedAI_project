@@ -44,11 +44,13 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=
     history = ObservationHistory(n_obs_steps)
     history.append(*policy_input(obs, env.camera_names, image_hw))
     trace = []
-    partial = directory / f"seed-{seed}.partial.mp4"
-    video = TaskVideo(partial, env.camera_names)
+    partial = directory / f"seed-{seed}.partial.mp4" if directory is not None else None
+    video = TaskVideo(partial, env.camera_names) if partial is not None else None
+    hit = bool(judge.get("success", False))
     try:
         try:
-            video.add(obs.images, f"{task} | seed {seed} | tick 0", judge)
+            if video is not None:
+                video.add(obs.images, f"{task} | seed {seed} | tick 0", judge)
             while not env.done:
                 pipe.send(("ok", (history.observation(task, obs.prompt), None)))
                 command, targets = pipe.recv()
@@ -58,22 +60,28 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=
                     raise ValueError("Expected a chunk of joint targets for the active task")
                 for predicted in targets:
                     if not np.isfinite(predicted).all():
-                        raise FloatingPointError("Non-finite ACT joint target")
+                        raise FloatingPointError("Non-finite policy joint target")
                     target = JointPositions(tuple(np.clip(predicted, *limits.T)))
                     obs, _, hit, timeout, judge = env.step(target)
                     history.append(*policy_input(obs, env.camera_names, image_hw))
-                    trace.append(dict(tick=obs.frame_no, action=target.values, **judge))
-                    video.add(obs.images, f"{task} | seed {seed} | tick {obs.frame_no}", judge)
+                    if video is not None:
+                        trace.append(dict(tick=obs.frame_no, action=target.values, **judge))
+                        video.add(obs.images, f"{task} | seed {seed} | tick {obs.frame_no}", judge)
                     if hit or timeout:
                         break
         finally:
-            video.close()
+            if video is not None:
+                video.close()
+        record = dict(seed=seed, success=hit, reason="success" if hit else "timeout",
+                      ticks=env.frame_no, final_judge=judge)
+        if partial is None:
+            pipe.send(("ok", (None, record)))
+            return True
         frames, _ = imageio_ffmpeg.count_frames_and_secs(partial)
         if frames != env.frame_no + 1:
             raise RuntimeError(f"Seed {seed}: encoded {frames} frames for {env.frame_no} control ticks")
         name = f"seed-{seed}-{'success' if hit else 'failure'}.mp4"
-        record = dict(seed=seed, success=hit, reason="success" if hit else "timeout",
-                      ticks=env.frame_no, video=name, video_frames=frames, final_judge=judge)
+        record.update(video=name, video_frames=frames)
         if task == "lift":
             record.update(peak_clearance_mm=1000 * max(t["cube_clearance_m"] for t in trace),
                           ever_bilateral=any(t["fixed_contact"] and t["moving_contact"] for t in trace))
@@ -87,7 +95,8 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=
         pipe.send(("ok", (None, record)))
         return True
     finally:
-        partial.unlink(missing_ok=True)
+        if partial is not None:
+            partial.unlink(missing_ok=True)
 
 
 def run_worker(pipe, task, image_hw, directory, n_obs_steps=1, max_ticks=None):

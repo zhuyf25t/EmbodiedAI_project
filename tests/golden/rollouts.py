@@ -17,11 +17,14 @@ ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / "output/success/run01-220-fresh50"
 
 
-def evaluate(code, checkpoint, destination):
+def evaluate(code, checkpoint, destination, max_ticks):
     env = {**os.environ, "PYTHONPATH": str(code), "CUDA_VISIBLE_DEVICES": "",
            "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
-    subprocess.run([sys.executable, "-m", "evaluation.rollout", "--checkpoint", str(checkpoint),
-                    "--out", str(destination), "--seed", "1000", "--episodes", "3", "--threads", "1"],
+    command = [sys.executable, "-m", "evaluation.rollout", "--checkpoint", str(checkpoint),
+               "--out", str(destination), "--seed", "1000", "--episodes", "3", "--threads", "1"]
+    if code == ROOT:
+        command.extend(["--max-ticks", str(max_ticks)])
+    subprocess.run(command,
                    cwd=code, env=env, check=True)
     folder, = destination.iterdir()
     traces = {}
@@ -53,8 +56,9 @@ def main():
                 weights = scratch / "untrained-stack.pt"
                 torch.save(saved, weights)
                 del saved
-            before = evaluate(old, weights, scratch / (task + "-before"))
-            after = evaluate(ROOT, weights, scratch / (task + "-after"))
+            historical_limit = 120 if task == "lift" else 300
+            before = evaluate(old, weights, scratch / (task + "-before"), historical_limit)
+            after = evaluate(ROOT, weights, scratch / (task + "-after"), historical_limit)
             if before != after:
                 raise ValueError(f"{task}: different rollout traces: {before} vs {after}")
             print(f"{task}: matched {before}", flush=True)

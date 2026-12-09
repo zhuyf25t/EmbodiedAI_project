@@ -24,6 +24,23 @@ def summary(episodes, *, max_ticks=None):
     return report
 
 
+def save_success_plot(report, path):
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import PercentFormatter
+
+    curve = report["success_by_tick"]
+    fig = Figure(figsize=(7, 4), layout="constrained")
+    ax = fig.subplots()
+    ax.step([row["ticks"] for row in curve], [row["rate"] for row in curve],
+            where="post", linewidth=2)
+    ax.set(xlim=(0, report["max_ticks"]), ylim=(0, 1.02), xlabel="Control tick",
+           ylabel="Cumulative success rate",
+           title=f"{report['task']} / {report['policy'].upper()}   ({report['successes']}/{report['total']})")
+    ax.yaxis.set_major_formatter(PercentFormatter(1))
+    ax.grid(alpha=.25)
+    fig.savefig(path, dpi=160)
+
+
 def paired(first, second):
     for key in ("task", "max_ticks"):
         if first[key] != second[key]:

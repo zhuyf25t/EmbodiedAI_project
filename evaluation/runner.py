@@ -1,6 +1,7 @@
 """Independent simulation processes share one batched inference model."""
 from contextlib import AbstractContextManager
 import multiprocessing as mp
+from time import perf_counter
 
 import numpy as np
 
@@ -46,7 +47,7 @@ class SimPool(AbstractContextManager):
                 proc.join()
         self.slots.clear()
 
-    def evaluate(self, model, seeds, device, horizon=EXECUTION_HORIZON):
+    def evaluate(self, model, seeds, device, horizon=EXECUTION_HORIZON, *, policy_seed=42):
         import torch
 
         seeds = list(seeds)
@@ -56,12 +57,18 @@ class SimPool(AbstractContextManager):
         results = []
         upcoming = iter(seeds)
         active = {}
+        generators = {}
+        durations = []
+        chunk_count = 0
 
         def assign(slot):
             seed = next(upcoming, None)
             if seed is not None:
                 self.slots[slot][0].send(("reset", seed))
                 active[slot] = seed
+                if getattr(model, "samples_action_noise", False):
+                    stream_seed = int(np.random.SeedSequence([policy_seed, seed]).generate_state(1, dtype=np.uint64)[0])
+                    generators[slot] = torch.Generator(device=device).manual_seed(stream_seed)
 
         for slot in range(min(len(self.slots), len(seeds))):
             assign(slot)
@@ -91,13 +98,25 @@ class SimPool(AbstractContextManager):
                              for k in ("images", "state", "obs_pad")}
                     for k in ("task", "prompt"):
                         batch[k] = [obs[k] for obs in observations]
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    started = perf_counter()
+                    if generators:
+                        shape = (model.cfg.chunk_size, model.cfg.state_dim)
+                        batch["action_noise"] = torch.stack([torch.randn(shape, device=device, generator=generators[s])
+                                                             for s in inputs])
                     chunk = model.predict_chunk(batch)
                     if chunk.shape != (len(observations), model.cfg.chunk_size, model.cfg.state_dim):
                         raise ValueError("Policy returned an invalid joint-target chunk")
-                    targets = chunk[:, :horizon]
-                    for slot, target in zip(inputs, targets.cpu().numpy(), strict=True):
+                    targets = chunk[:, :horizon].cpu().numpy()
+                    durations.append(perf_counter() - started)
+                    chunk_count += len(targets)
+                    for slot, target in zip(inputs, targets, strict=True):
                         self.slots[slot][0].send(("advance", target))
         by_seed = {e["seed"]: e for e in results}
         if len(results) != len(seeds) or set(by_seed) != set(seeds):
             raise RuntimeError("Incomplete evaluation")
+        self.inference = dict(batches=len(durations), chunks=chunk_count, total_seconds=sum(durations),
+                              median_batch_ms=float(np.median(durations)*1000),
+                              p95_batch_ms=float(np.percentile(durations, 95)*1000))
         return [by_seed[s] for s in seeds]

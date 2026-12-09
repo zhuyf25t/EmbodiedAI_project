@@ -14,8 +14,11 @@ def save_checkpoint(path, value):
 def inference_checkpoint(saved):
     weights = {key: saved[key] for key in (
         "epoch", "config", "protocol", "model", "stats", "training_data", "validation")}
-    if "preprocessing" in saved:
-        weights["preprocessing"] = saved["preprocessing"]
+    if "ema_model" in saved:
+        weights["model"] = saved["ema_model"]
+    for key in ("preprocessing", "closed_loop_validation"):
+        if key in saved:
+            weights[key] = saved[key]
     return weights
 
 
@@ -55,6 +58,7 @@ def validate_checkpoint(saved, task, seeds):
         if value.shape != (len(joints),) or not np.isfinite(value).all() or (key.endswith("_std") and np.any(value <= 0)):
             raise ValueError(f"Invalid checkpoint normalization: {key}")
     excluded = {row["seed"] for row in saved["training_data"]} | set(protocol["validation_seeds"])
+    excluded.update(protocol.get("selection_seeds", []))
     overlap = sorted(excluded.intersection(seeds))
     if overlap:
         raise ValueError(f"Test seeds overlap training or validation: {overlap}")
@@ -68,6 +72,9 @@ def load_policy(saved, task, seeds, device):
     name = saved["protocol"].get("policy_type", saved.get("policy_type", "act"))
     _, policy_class = policy_classes(name)
     model = policy_class(cfg, pretrained=False)
-    model.load_state_dict(saved["model"])
+    for key, value in model.protocol().items():
+        if key in saved["protocol"] and saved["protocol"][key] != value:
+            raise ValueError(f"Inconsistent checkpoint protocol: {key}")
+    model.load_state_dict(saved.get("ema_model", saved["model"]))
     model.set_normalization(saved["stats"])
     return model.to(device).eval()

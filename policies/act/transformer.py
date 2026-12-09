@@ -1,26 +1,5 @@
-"""Position embeddings and attention layers from MuJoCo-VISTA-ACT."""
-import math
-import torch
+"""Attention layers from MuJoCo-VISTA-ACT."""
 from torch import nn
-
-def sine_1d(position, dim):
-    if dim % 2:
-        raise ValueError("Sine embedding dimension must be even")
-    frequency = torch.exp(
-        -math.log(10000.0) * torch.arange(0, dim, 2, device=position.device) / dim
-    )
-    angle = position.float().unsqueeze(-1) * frequency
-    return torch.stack((angle.sin(), angle.cos()), dim=-1).flatten(-2)
-
-
-def sine_2d(height, width, dim, device):
-    # 与特征 flatten(2) 一致：行优先；两个坐标各占一半通道。
-    if dim % 4:
-        raise ValueError("2D sine embedding dimension must be divisible by 4")
-    y = (torch.arange(height, device=device) + 0.5) / height * 2 * math.pi
-    x = (torch.arange(width, device=device) + 0.5) / width * 2 * math.pi
-    yy, xx = torch.meshgrid(y, x, indexing="ij")
-    return torch.cat((sine_1d(yy, dim // 2), sine_1d(xx, dim // 2)), -1).reshape(-1, dim)
 
 
 class EncoderLayer(nn.Module):

@@ -38,4 +38,4 @@ class Policy(nn.Module, ABC):
 
     @abstractmethod
     def validation_loss(self, components):
-        """Reconstruct the selection objective from epoch-wide component means."""
+        """Reconstruct the offline validation loss from epoch-wide component means."""

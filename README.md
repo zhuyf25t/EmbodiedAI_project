@@ -1,8 +1,8 @@
-# SO-101 · MuJoCo · VISTA 示范采集与 ACT 训练
+# SO-101 · MuJoCo · VISTA 示范采集与多策略训练
 
-右臂抬红块（Lift）、右臂把红块叠到绿块上（Stack）、双臂分拣（Sort）。三个任务共用一张桌子、两台 SO-101 和一套 10 Hz 控制接口。VISTA 根据相机画面和手臂状态操作，采集器保存每拍的观测与关节目标，并把成功示范导出为 HDF5。ACT 从这些示范学习，每个任务独立训练一份策略。
+右臂抬红块（Lift）、右臂把红块叠到绿块上（Stack）、双臂分拣（Sort）。三个任务共用一张桌子、两台 SO-101 和一套 10 Hz 控制接口。VISTA 根据相机画面和手臂状态操作，采集器保存每拍的观测与关节目标，并把成功示范导出为 HDF5。ACT、Diffusion Policy 和 Flow Matching 都从这些示范学习，每个任务独立训练一份策略。
 
-已有 VISTA 批次可直接从 `data/<批次名>/` 读取。`demos/` 负责准备训练样本，`policies/` 定义策略，`training/` 负责训练，`evaluation/` 在 MuJoCo 中做闭环评估。当前已接入 ACT，后续计划在同一批示范上加入 Diffusion Policy（DP）和 Flow Matching（FM），按任务比较三种策略。
+已有 VISTA 批次可直接从 `data/<批次名>/` 读取。`demos/` 负责准备训练样本，`policies/` 定义策略，`training/` 负责训练，`evaluation/` 在 MuJoCo 中做闭环评估。可用的策略名为 `act`、`diffusion` 和 `flow_matching`。
 
 ## 用 Stack 跑通采集、训练和闭环评估
 
@@ -34,7 +34,7 @@ python -m pip install -r requirements.txt -r requirements-train.txt
 python -m evaluation.rollout --out stack_v1 --task stack --seed 1000 --episodes 100 --threads 10
 ```
 
-这里的 `--out stack_v1` 对应第 2 步的训练实验名。ACT 从随机初姿开始，根据相机和实测关节状态预测动作，每执行 8 拍重新观察。示例测试 seed 1000–1099，与示范 seed 分开。终端结尾会打印本次评估目录；打开该目录的 `summary.json` 看 `successes / total`，打开相应 seed 的 MP4 看成功或失败的过程。正式入口中 Stack 每局上限为 300 拍，`--episodes 100` 指测试 100 局。
+这里的 `--out stack_v1` 对应第 2 步的训练实验名。ACT 从随机初姿开始，根据相机和实测关节状态预测动作，每执行 8 拍重新观察。示例测试 seed 1000–1099，与示范 seed 分开。终端结尾会打印本次评估目录；打开该目录的 `summary.json` 看 `successes / total`，打开相应 seed 的 MP4 看成功或失败的过程。正式入口中三个任务每局默认上限为 1000 拍，`--episodes 100` 指测试 100 局。
 
 ## 先看三个场景
 
@@ -145,20 +145,6 @@ python -m scene.review_tabletop data/run01/sort --seed 0 --attempt 2 --replay
 
 复核工具在所选的 attempt 中生成同步录像 `episode.mp4`、动作回执 `play_receipts.json`、关键帧和 `verification.json`。`--replay` 额外从随机初姿重放动作，对照逐拍状态、裁判和边界帧图像。省略 seed 和 attempt 会复核该任务下所有有记录的已结束尝试。
 
-## 三个任务的实际录制结果
-
-以下是批次 `run01` 的首批 seed 0–9。三个任务都使用 SOL xhigh，每局最多 24 轮 play。
-
-| 任务 | 首试成功 | 补录 | 已保存示范 |
-| --- | ---: | ---: | ---: |
-| Lift | 10/10 | — | 10 |
-| Stack | 10/10 | — | 10 |
-| Sort | 3/10 | 7/7 | 10 |
-
-Sort 首轮有 7 局在动作期间收到 HTTP 429，原记录保存在对应 seed 的 `attempt_01`。双并发补录成功的 7 局保存在 `attempt_02`。在 seed 0–9 上，Sort 一共启动 17 次，10 个 seed 最终都有示范。
-
-同一批次的 seed 10–19 使用 SOL high、5 个并发 worker 和相同的 24 轮上限。Lift、Stack 首试各成功 10/10。Sort 首试成功 7/10，seed 14 首次遇到 HTTP 429，补录在第 23 轮成功；seed 16 和 18 用满 24 轮，按策略失败保留。新增示范共 28 条。截至 seed 19，可训练的 HDF5 为 Lift 20 条、Stack 20 条、Sort 18 条。
-
 ## 控制与模型工具
 
 `move_by(dx_mm,dy_mm,dz_mm)` 从当前实测 TCP 起步，每轴至多 100 mm；可选 `grasp_yaw_deg` 是相对基座中性抓取朝向的绝对角，范围 ±45°，省略时保持上一朝向。控制层负责逆运动学和逐拍插值。双臂操作要指定活动臂，另一臂保持当前关节目标。闭爪只返回夹稳与否，抬升后由 VISTA 看图复核。未稳定会收到 `SETTLE_TIMEOUT`，下一次用 `observe` 或续发同一夹爪指令等待。
@@ -166,6 +152,64 @@ Sort 首轮有 7 局在动作期间收到 HTTP 429，原记录保存在对应 se
 首轮另附一张带毫米刻度的固定相机副本，供模型目视读取桌上方块的顶面位置。标尺根据相机标定和固定基座绘制。示范保存同步相机的原始 RGB。`read_ruler` 可按模型指定的毫米范围逐点读取同一张 front 原图的 RGB，由模型自己判断颜色、方位和步幅。若下降受阻且实测关节和图像已稳定，允许原朝向纯竖直上退重新对准。已静止而实测仍未到指定位置的移动报 `MOTION_BLOCKED`，整批后续动作取消，下一步从实测关节重新规划。
 
 Stack 的 `mark_span` 只对 VISTA 选择的四个毫米边界取中点。
+
+## 在 RTX 4090 上比较三种策略
+
+在训练机上准备 Python 3.11、项目代码和完整的 `data/run01/`。Linux 无桌面环境用 EGL 渲染 MuJoCo。下面使用 PyTorch 2.10.0 的 CUDA 12.8 发行包，驱动须支持该版本。三种策略只需一份 torchvision 的 ImageNet ResNet-18 初始化权重。训练首次自动下载到 Torch 缓存，后续实验复用。各任务的动作模型从头训练。[PyTorch 安装版本表](https://pytorch.org/get-started/previous-versions/)
+
+```bash
+python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-train.txt -r requirements.txt
+python -c "import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(), torch.version.cuda)"
+export MUJOCO_GL=egl
+```
+
+以下 Bash 命令在每个任务上串行训练三种策略。ACT 的历史基线默认看一拍，这里显式用两拍，与 DP、FM 的默认配置一致。三种策略使用相同的全图输入、均匀采样、32 拍动作块和 8 拍执行间隔。
+
+```bash
+set -e
+for task in lift stack sort; do
+  python -m training.train --policy act --obs-steps 2 --task "$task" --data data/run01 --out final_compare --epochs 50
+  for policy in diffusion flow_matching; do
+    python -m training.train --policy "$policy" --task "$task" --data data/run01 --out final_compare --epochs 50 \
+      --split-from "output/act/final_compare/$task/training_data.json"
+  done
+done
+```
+
+- **Diffusion Policy** 用条件 Transformer 预测动作噪声，训练采用 100 个余弦噪声等级，推理采用 10 步 DDIM。[Diffusion Policy](https://arxiv.org/abs/2303.04137) · [DDIM](https://arxiv.org/abs/2010.02502)
+- **Flow Matching** 在高斯噪声到示范动作的直线路径上学习速度场，推理用 10 步欧拉积分。两种策略均屏蔽动作块末端的填充，在一次采样的十步中复用观测编码。[Flow Matching](https://arxiv.org/abs/2210.02747)
+- **选择权重**。每组训练 50 轮，每轮用同一批留出示范计算验证损失，保存本组最低损失的 `best.pt`，平分取较早轮次。ACT 用 `L1 + 10 × KL`，Diffusion Policy 用噪声预测 MSE，Flow Matching 用速度预测 MSE。后两者验证 EMA 权重并固定验证噪声。训练完成后用最佳权重做闭环评估。
+- **记录用时**。每轮的 `epoch_*.json` 保存训练秒数、离线验证秒数、训练样本吞吐和峰值 CUDA 张量显存。`runtime.json` 汇总各阶段耗时、累计运行时间、GPU 型号与显存容量、PyTorch/CUDA/cuDNN 版本。累计运行时间包含本次进程的数据准备与写权重时间，续训接上已完成轮次，扣除停机间隔。首轮含数据加载器启动开销，可用后续几轮的实测值估计剩余用时。
+- **恢复**。例如 `python -m training.train --policy diffusion --task lift --out final_compare --data data/run01 --resume`。训练读取已保存的配方、在线参数、EMA、优化器与随机状态；评估默认加载 `best.pt`。
+
+训练完成后执行下面的 Bash 命令。每组用最佳权重测相同的 100 个 seed（1000–1099），每局至多 1000 个控制拍。
+
+```bash
+set -e
+for task in lift stack sort; do
+  for policy in act diffusion flow_matching; do
+    python -m evaluation.rollout --policy "$policy" --task "$task" --out final_compare \
+      --episodes 100 --max-ticks 1000 --archive-dir output/downloads/final_compare
+  done
+done
+```
+
+`output/downloads/final_compare/` 下每组生成一个 `<policy>-<task>.zip`，共九包。新包通过 CRC 校验后替换同名包。MP4 保留原始编码，JSON 使用 ZIP Deflate 压缩。
+
+| 每组可下载记录 | 内容 |
+| --- | --- |
+| `rollout/seed-*.mp4`、`rollout/seed-*.json` | 每个 seed 的完整录像，逐拍关节目标与裁判、终止原因和拍数 |
+| `rollout/summary.json`、`rollout/success_by_tick.png` | 整体成功率、逐局结果、累计成功率阶梯曲线及源数据、推理耗时 |
+| `training/recipe.json`、`training/training_data.json` | 实验配置、按整局冻结的划分、HDF5 路径和哈希、归一化统计 |
+| `training/epoch_*.json`、`training/runtime.json` | 各轮训练与验证损失、耗时、吞吐、峰值显存、软硬件环境、最佳轮次 |
+| `records.json` | 绘图用的逐轮指标、逐局结果、成功率曲线、两个 checkpoint 的大小（字节）与评估权重 SHA-256 |
+
+`records/<policy>-<task>.json` 与包内的 `records.json` 相同，可单独下载。`best.pt` 和 `last.pt` 保存在 GPU 机的 `output/<policy>/final_compare/<task>/`。已完成的评估可以重新打包：
+
+```bash
+python -m evaluation.archive <本次评估目录> <对应训练目录> output/downloads/final_compare
+```
 
 ## 在 GPU 上训练 ACT
 
@@ -184,7 +228,7 @@ python -m training.train --policy act --out run01 --task sort
 | 参数 | 默认值与用途 |
 | --- | --- |
 | `--data` | `data/<out>`。若想用同一批示范另开实验，可用 `--out experiment2 --data data/run01`。 |
-| `--epochs` / `--batch-size` | 100 / 8。续训时 epochs 表示总轮数，batch size 沿用初次训练的值。 |
+| `--epochs` / `--batch-size` | 50 / 8。续训时 epochs 表示总轮数，batch size 沿用初次训练的值。 |
 | `--workers` | 2。每个数据加载器用于读取 HDF5 和缩放相机图像的进程数，0 表示在训练进程中读取。 |
 | `--resume` | 从同名任务实验的 `last.pt` 续训。实验目录已存在时，新训练需要另取名字。 |
 
@@ -194,13 +238,9 @@ python -m training.train --policy act --out run01 --task lift --resume --epochs 
 
 模型使用共享的 ResNet-18 逐相机编码图像，将实测关节状态和 CVAE 潜变量送入 Transformer，一次预测 32 拍关节目标。Lift 和 Stack 用两路相机、6 维目标；Sort 用三路相机、按左臂再右臂排列的 12 维目标。每局的回位拍也参与监督。
 
-**全图与均匀采样。** 三项任务的每路 640×480 RGB 都整幅缩放到 320×240。每个 epoch 均匀打乱训练控制拍，每拍作为起点一次，动作块沿原始时间轴连续取出。中期 Stack 实验用过前视裁剪和开合爪附近加权采样，历史成绩随原配方保存在中期材料中。正式评估入口会拒绝标有 `crop-front` 的权重。复用中期 Stack 的 186/20 整局划分，从头训练全图模型可运行：
+**全图与均匀采样。** 三项任务的每路 640×480 RGB 都整幅缩放到 320×240。每个 epoch 均匀打乱训练控制拍，每拍作为起点一次，动作块沿原始时间轴连续取出。中期 Stack 实验用过前视裁剪和开合爪附近加权采样，历史成绩随原配方保存在中期材料中。正式评估入口会拒绝标有 `crop-front` 的权重。
 
-```bash
-python -m training.train --policy act --task stack --data data/run01 --out stack_standard --epochs 50 --split-from output/success/run01-220-fresh50/stack/training_data.json
-```
-
-`--config` 默认读取 `configs/act.yaml`。默认看当前一拍，预测 32 拍，执行前 8 拍。`model.n_obs_steps` 控制相邻帧历史长度，`execution_horizon` 控制重新观测前的执行步数。每个样本带任务名和原始指令，当前 ACT 的输入是图像和关节状态。运行目录的 `recipe.json`、`training_data.json` 和权重记录实际配置、划分、归一化及部署协议。
+`--policy act` 默认读取 `configs/act.yaml`。ACT 历史基线看当前一拍，预测 32 拍，执行前 8 拍。`model.n_obs_steps` 控制相邻帧历史长度，`execution_horizon` 控制重新观测前的执行步数。每个样本带任务名和原始指令，当前 ACT 的输入是图像和关节状态。运行目录的 `recipe.json`、`training_data.json` 和权重记录实际配置、划分、归一化及部署协议。
 
 在 Python 脚本或 notebook 中读取示范、构建 ACT 模型时，使用以下导入路径。
 
@@ -224,11 +264,11 @@ python -m evaluation.rollout --out run01 --task lift
 
 把 `lift` 换成 `stack` 或 `sort` 即可评估对应的权重。默认从 seed 1000 到 1099（含两端），共 100 局、100 个 MP4，最多 10 个仿真进程共享一个批量推理模型。有 CUDA 时使用 GPU 推理。小规模试跑可用 `--seed 1000 --episodes 5 --threads 2`。测试 seed 与权重记录的训练或验证 seed 重合时会报错。
 
-每局从第 0 帧的随机臂姿开始，由 ACT 自己完成回位。从实测关节与原始相机图像预测动作，执行训练协议指定的前 8 拍，再观察并重新预测。每个 10 Hz 控制拍调用该场景自己的裁判，成功立即结束。Lift 最多 120 拍，Stack 和 Sort 最多 300 拍。当前 Sort 的成功示范中，seed 10 和 14 分别用了 336 和 408 拍，超过这项评估的 30 秒时限。
+每局从第 0 帧的随机臂姿开始，由 ACT 自己完成回位。从实测关节与原始相机图像预测动作，执行训练协议指定的前 8 拍，再观察并重新预测。每个 10 Hz 控制拍调用该场景自己的裁判，成功立即结束。三个任务默认最多 1000 个控制拍（100 秒仿真时间），含第 0 帧的超时录像有 1001 帧。可用 `--max-ticks` 显式复现历史上限。
 
 每次评估都在 `output/eval/<out>/<task>/seeds-<首>-<尾>-<唯一编号>/` 新建目录。每局保存 `seed-1000-success.mp4` 或 `seed-1000-failure.mp4` 和对应的 `seed-1000.json`，后者含实际关节目标与逐拍裁判结果。录像从初始帧录到终态，帧数等于控制拍数加一。全部 seed 完成后才写 `summary.json`，给出成功数、总局数、成功率、逐局结果、录像文件名和权重 SHA-256。中断时已完成的局保留在本次评估目录。
 
-要与中期的时限比较，可在同一次评估中指定 `--max-ticks 2000`。`summary.json` 的 `success_by_tick` 列出累计成功数发生变化的拍数，分母包含所有测试 seed。比较两次相同任务、相同时限、相同 seed 的结果：
+`success_by_tick.png` 按首次成功拍绘制阶梯曲线，超时局一直计入分母。`summary.json` 同时保存策略名、采样随机种子、评估硬件、闭环总耗时及批量推理延迟（中位数和 P95）。要与中期的时限比较，可在同一次评估中指定 `--max-ticks 2000`。`summary.json` 的 `success_by_tick` 列出累计成功数发生变化的拍数，分母包含所有测试 seed。比较两次相同任务、相同时限、相同 seed 的结果：
 
 ```bash
 python -m evaluation.metrics path/to/first/summary.json path/to/second/summary.json
@@ -252,14 +292,21 @@ demos/                  HDF5 校验、整局划分、全图缩放、归一化、
 policies/
   base.py               策略的训练损失与动作块预测接口
   registry.py           按策略名查找模型与配置类
+  encoder.py            三种策略共用的多相机与本体感知观测编码
+  generative.py         DP 与 FM 共用的条件 Transformer 和掩码损失
   act/                  ACT 模型及 Transformer 层
+  diffusion/            policy.py 定义策略，scheduler.py 管理 DDPM 加噪与 DDIM 采样时间步
+  flow_matching/        policy.py 实现直线路径速度回归与欧拉采样
 training/
   train.py              训练命令入口
   trainer.py            训练循环、验证与断点续训
   checkpoint.py         权重保存、加载与部署协议校验
-configs/act.yaml        全图 ACT 的训练和执行配置
+  runtime.py            硬件环境与 CUDA 同步计时
+  selection.py          历史闭环选模配方的支持代码
+configs/                act.yaml、diffusion.yaml、flow_matching.yaml
 evaluation/
   rollout.py            闭环评估命令入口
+  archive.py            校验整组结果并打包录像、轨迹、配置与指标
   runner.py             调度仿真进程与批量策略推理
   sim_worker.py         逐拍执行动作、调用裁判并录制单局
   metrics.py            成功率曲线与同一组 seed 的配对比较
@@ -274,12 +321,15 @@ tests/
   test_act_training.py
   test_act_rollout.py
   test_policy_pipeline.py
+  test_archive.py       核对下载包完整性与权重身份
+  test_generative.py
+  test_training_resume.py
 ```
 
 运行 `python -m unittest discover -s tests -p "test_collection_batch.py"` 可以在临时目录、使用离线模型验证续录、扩容、补录和导出。运行 `python -m unittest discover -s tests -p "test_tabletop_tasks.py"` 可验证场景和控制边界。安装两份依赖后，`python -m unittest discover -s tests -v` 可运行完整测试，含真实 MuJoCo 环境的多进程评估与逐帧视频校验。实际数据、权重、在线日志及 API 密钥均保存在本地。
 
 
-在保存有 run01 和中期权重的本机，从仓库根目录运行以下基线检查。运行需要 CPU 版 PyTorch、MuJoCo、Git 及本机进程管道权限。
+有 `data/run01` 即可运行 `tests.golden.training`。历史 `check` 和 `rollouts` 的完整复现还需原中期权重，本地旧权重已清理。
 
 - `python -m tests.golden.check` 在生成参考结果的软件与渲染环境中，复核固定原语、样本及全图关节目标。
 - `python -m tests.golden.training` 用真实 Lift 示范的小子集比较两轮 CPU 优化的训练和验证指标。
