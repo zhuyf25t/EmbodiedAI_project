@@ -8,7 +8,7 @@ import torch
 from policies.registry import policy_classes
 from tests.test_act_rollout import fixture
 from training.checkpoint import inference_checkpoint, load_policy
-from training.selection import selection_seeds
+from evaluation.checks import validate_checkpoint
 from training.train import parse_args
 
 
@@ -29,7 +29,7 @@ class GenerativePolicyTest(unittest.TestCase):
                 args = parse_args(["--task", "lift", "--out", "check", "--policy", name])
                 self.assertEqual(args.config.name, f"{name}.yaml")
                 self.assertEqual(policy_classes(name)[1].__module__, f"policies.{name}.policy")
-                self.assertEqual(args.recipe["model"]["n_obs_steps"], 2)
+                self.assertEqual(args.recipe["model"]["n_obs_steps"], 1)
                 model, _ = self.make_policy(name)
                 labels, noise = torch.randn(3, 8, 6), torch.randn(3, 8, 6)
                 noisy, time, target = model.training_path(labels, noise, torch.Generator().manual_seed(7))
@@ -53,17 +53,11 @@ class GenerativePolicyTest(unittest.TestCase):
         args = parse_args(["--out", "check", "--task", "lift", "--policy", "diffusion"])
         self.assertNotIn("selection", args.recipe)
         self.assertEqual(args.epochs, 50)
-        options = dict(interval=10, episodes=30, seed_start=10000, workers=4, max_ticks=1000)
-        demos = {"train": [{"seed": 42}], "validation": [{"seed": 43}]}
-        self.assertEqual(selection_seeds(options, demos), list(range(10000, 10030)))
-        for start in (42, 43, 1000):
-            with self.assertRaisesRegex(ValueError, "overlap"):
-                selection_seeds({**options, "seed_start": start}, demos)
         model, saved = self.make_policy("diffusion")
         saved.update(config=asdict(model.cfg), model=model.state_dict())
         saved["protocol"].update(model.protocol(), selection_seeds=[10000])
         with self.assertRaisesRegex(ValueError, "overlap"):
-            load_policy(saved, "lift", [10000], torch.device("cpu"))
+            validate_checkpoint(saved, "lift", [10000])
 
     def test_dual_arm_masks_physical_units_and_ema_reload(self):
         for name in ("diffusion", "flow_matching"):
@@ -95,5 +89,5 @@ class GenerativePolicyTest(unittest.TestCase):
                     best = inference_checkpoint(saved)
                     self.assertNotIn("ema_model", best)
                     for weights in (saved, best):
-                        restored = load_policy(weights, "sort", [1000], torch.device("cpu"))
+                        restored = load_policy(weights, torch.device("cpu"))
                         torch.testing.assert_close(restored.predict_chunk(batch), predicted*2 + 3)

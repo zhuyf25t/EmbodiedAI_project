@@ -17,7 +17,7 @@ from demos.windows import collate_windows
 from evaluation.metrics import paired, summary
 from evaluation.sim_worker import ObservationHistory
 from policies.act.policy import ACT, ModelConfig
-from training.checkpoint import validate_checkpoint
+from evaluation.checks import validate_checkpoint
 from training.trainer import run_epoch
 from tests.test_act_training import add_episode
 from tests.test_act_rollout import fixture

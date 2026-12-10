@@ -1,0 +1,6 @@
+seed_start: 1000
+episodes: 500
+workers: 10
+policy_seed: 42
+video_seeds: 50
+max_ticks: null

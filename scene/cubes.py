@@ -6,7 +6,7 @@ import numpy as np
 class TwoCubes:
     colors = ("red", "green")
     dual = False
-    max_steps = 300
+    max_steps = 1000
     stable_ticks = 5
     carry_height = .075
 

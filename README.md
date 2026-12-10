@@ -25,7 +25,7 @@ python -c "import torch; print(torch.cuda.is_available())"
 python -m training.train --policy act --data data/stack_demo --out stack_v1 --task stack
 ```
 
-训练读取清单中有导出记录的成功局。每轮保存离线指标，验证集上 `L1 + 10 × KL` 最低的权重写入 `output/act/stack_v1/stack/best.pt`。`last.pt` 用于恢复同一次训练。日后扩充示范再训时，保留 `--data` 指向扩充后的批次，另取实验名（例如 `--out stack_v2`），即可把新旧示范一起重新划分为训练集和验证集。
+训练读取清单中有导出记录的成功局。每轮保存离线指标，验证集上 `L1 + 10 × KL` 最低的权重写入 `output/act/stack_v1/stack/best_loss.pt`。`last.pt` 用于恢复同一次训练。日后扩充示范再训时，保留 `--data` 指向扩充后的批次，另取实验名（例如 `--out stack_v2`），即可把新旧示范一起重新划分为训练集和验证集。
 
 **3. 让 ACT 独立操作机械臂。** 在有 MuJoCo、训练依赖和上述权重的机器上运行。Linux 无窗口 GPU 渲染可设置 `MUJOCO_GL=egl`。
 
@@ -164,52 +164,37 @@ python -c "import torch; assert torch.cuda.is_available(); print(torch.cuda.get_
 export MUJOCO_GL=egl
 ```
 
-以下 Bash 命令在每个任务上串行训练三种策略。ACT 的历史基线默认看一拍，这里显式用两拍，与 DP、FM 的默认配置一致。三种策略使用相同的全图输入、均匀采样、32 拍动作块和 8 拍执行间隔。
-
-```bash
-set -e
-for task in lift stack sort; do
-  python -m training.train --policy act --obs-steps 2 --task "$task" --data data/run01 --out final_compare --epochs 50
-  for policy in diffusion flow_matching; do
-    python -m training.train --policy "$policy" --task "$task" --data data/run01 --out final_compare --epochs 50 \
-      --split-from "output/act/final_compare/$task/training_data.json"
-  done
-done
-```
-
-- **Diffusion Policy** 用条件 Transformer 预测动作噪声，训练采用 100 个余弦噪声等级，推理采用 10 步 DDIM。[Diffusion Policy](https://arxiv.org/abs/2303.04137) · [DDIM](https://arxiv.org/abs/2010.02502)
-- **Flow Matching** 在高斯噪声到示范动作的直线路径上学习速度场，推理用 10 步欧拉积分。两种策略均屏蔽动作块末端的填充，在一次采样的十步中复用观测编码。[Flow Matching](https://arxiv.org/abs/2210.02747)
-- **选择权重**。每组训练 50 轮，每轮用同一批留出示范计算验证损失，保存本组最低损失的 `best.pt`，平分取较早轮次。ACT 用 `L1 + 10 × KL`，Diffusion Policy 用噪声预测 MSE，Flow Matching 用速度预测 MSE。后两者验证 EMA 权重并固定验证噪声。训练完成后用最佳权重做闭环评估。
-- **记录用时**。每轮的 `epoch_*.json` 保存训练秒数、离线验证秒数、训练样本吞吐和峰值 CUDA 张量显存。`runtime.json` 汇总各阶段耗时、累计运行时间、GPU 型号与显存容量、PyTorch/CUDA/cuDNN 版本。累计运行时间包含本次进程的数据准备与写权重时间，续训接上已完成轮次，扣除停机间隔。首轮含数据加载器启动开销，可用后续几轮的实测值估计剩余用时。
-- **恢复**。例如 `python -m training.train --policy diffusion --task lift --out final_compare --data data/run01 --resume`。训练读取已保存的配方、在线参数、EMA、优化器与随机状态；评估默认加载 `best.pt`。
-
-训练完成后执行下面的 Bash 命令。每组用最佳权重测相同的 100 个 seed（1000–1099），每局至多 1000 个控制拍。
+三种策略统一使用一拍观测、完整画面、32 拍动作块和 8 拍执行间隔。视觉骨干使用 ImageNet ResNet-18。每组训练 50 轮，batch size 8，三种算法均以衰减率 0.995 更新 EMA。
 
 ```bash
 set -e
 for task in lift stack sort; do
   for policy in act diffusion flow_matching; do
-    python -m evaluation.rollout --policy "$policy" --task "$task" --out final_compare \
-      --episodes 100 --max-ticks 1000 --archive-dir output/downloads/final_compare
+    args=()
+    if [ "$policy" != act ]; then args+=(--split-from "output/act/n1_compare/$task/training_data.json"); fi
+    python -m experiments.sim_compare --policy "$policy" --task "$task" --data data/run01 --out n1_compare "${args[@]}"
+    python -m experiments.report --policy "$policy" --task "$task" --out n1_compare
   done
 done
 ```
 
-`output/downloads/final_compare/` 下每组生成一个 `<policy>-<task>.zip`，共九包。新包通过 CRC 校验后替换同名包。MP4 保留原始编码，JSON 使用 ZIP Deflate 压缩。
+- `last.pt` 保存在线模型、EMA、优化器和随机状态，用于续训。仿真实验使用原命令加 `--resume`，省略 `--split-from`。
+- `best_loss.pt` 保存离线验证损失最低的 EMA 权重。ACT 使用 L1 + 10 × KL，DP 使用噪声预测 MSE，FM 使用速度预测 MSE。
+- 每五轮保存 `ckpt_epoch_XXX.pt`，仿真实验同步在 seed 500–599 上验证 100 局。结果逐轮写入 `sim_val/`，按成功率、成功局平均拍数、轮次顺序选出闭环验证最佳权重。`python -m training.train` 仅训练并保存权重。
+- `output/eval/n1_compare/reports/<task>/` 保存每组的图、逐轮 CSV 和训练耗时。同一任务三组完成后生成汇总表。
 
-| 每组可下载记录 | 内容 |
-| --- | --- |
-| `rollout/seed-*.mp4`、`rollout/seed-*.json` | 每个 seed 的完整录像，逐拍关节目标与裁判、终止原因和拍数 |
-| `rollout/summary.json`、`rollout/success_by_tick.png` | 整体成功率、逐局结果、累计成功率阶梯曲线及源数据、推理耗时 |
-| `training/recipe.json`、`training/training_data.json` | 实验配置、按整局冻结的划分、HDF5 路径和哈希、归一化统计 |
-| `training/epoch_*.json`、`training/runtime.json` | 各轮训练与验证损失、耗时、吞吐、峰值显存、软硬件环境、最佳轮次 |
-| `records.json` | 绘图用的逐轮指标、逐局结果、成功率曲线、两个 checkpoint 的大小（字节）与评估权重 SHA-256 |
-
-`records/<policy>-<task>.json` 与包内的 `records.json` 相同，可单独下载。`best.pt` 和 `last.pt` 保存在 GPU 机的 `output/<policy>/final_compare/<task>/`。已完成的评估可以重新打包：
+最终在 seed 1000–1499 上比较最低损失、最后一轮和闭环验证最佳三种选法，同一轮的相同推理权重只测一次。每局上限 1000 拍，全部保存逐局记录，前 50 局录制 MP4。
 
 ```bash
-python -m evaluation.archive <本次评估目录> <对应训练目录> output/downloads/final_compare
+set -e
+for task in lift stack sort; do
+  for policy in act diffusion flow_matching; do
+    python -m experiments.final_test --policy "$policy" --task "$task" --out n1_compare
+  done
+done
 ```
+
+`output/downloads/n1_compare/` 下每组有一个 `<policy>-<task>.zip`，包含每个入选轮次的逐局记录和视频、成功率曲线、训练记录及绘图源数据。全部候选权重保存在原训练目录。
 
 ## 在 GPU 上训练 ACT
 
@@ -249,13 +234,13 @@ from demos.vista_hdf5 import Demonstrations
 from policies.act.policy import ACT, ModelConfig
 ```
 
-每次新训练从已成功导出的示范中按**整局**留约 20% 验证。按 seed 排序后分段固定抽样，让验证集覆盖较早和较晚采集的局。训练集单独计算关节状态与动作的归一化统计。动作片段到本局末尾即填充，填充位置不计入 L1。每轮在留出集上计算 `L1 + 10 × KL`，固定验证的潜变量抽样，按最低验证损失选 `best.pt`，平分取较早轮次。真实执行时潜变量取零。任务成功率须另做闭环评估。[ACT 原论文与示意图](https://tonyzhaozh.github.io/aloha/) · [作者的损失实现](https://github.com/tonyzhaozh/act/blob/main/policy.py)
+每次新训练从已成功导出的示范中按**整局**留约 20% 验证。按 seed 排序后分段固定抽样，让验证集覆盖较早和较晚采集的局。训练集单独计算关节状态与动作的归一化统计。动作片段到本局末尾即填充，填充位置不计入 L1。每轮在留出集上计算 `L1 + 10 × KL`，固定验证的潜变量抽样，按最低验证损失选 `best_loss.pt`，平分取较早轮次。真实执行时潜变量取零。任务成功率须另做闭环评估。[ACT 原论文与示意图](https://tonyzhaozh.github.io/aloha/) · [作者的损失实现](https://github.com/tonyzhaozh/act/blob/main/policy.py)
 
-`output/act/run01/<task>/` 中的 `training_data.json` 保存训练与验证 seed、相对路径、哈希和归一化统计，`epoch_*.json` 保存两组的 L1、KL 与总损失，`best.pt` 用于推理，`last.pt` 同时保存优化器和随机状态。续训读取初次保存的清单并核对哈希；想纳入后来补录的示范时，使用新的实验名。
+`output/act/run01/<task>/` 中的 `training_data.json` 保存训练与验证 seed、相对路径、哈希和归一化统计，`epoch_*.json` 保存两组的 L1、KL 与总损失，`best_loss.pt` 用于推理，`last.pt` 同时保存优化器和随机状态。续训读取初次保存的清单并核对哈希；想纳入后来补录的示范时，使用新的实验名。
 
-## 评估 best.pt
+## 评估 best_loss.pt
 
-在 MuJoCo 里从随机初姿闭环执行 ACT，并为每个测试 seed 保存同步相机录像。准备好 `output/act/run01/lift/best.pt`，从项目根目录运行。独立的评估机器只需要项目代码、依赖和该权重。无窗口 Linux 可先设置 `MUJOCO_GL=egl`。
+在 MuJoCo 里从随机初姿闭环执行 ACT，并为每个测试 seed 保存同步相机录像。准备好 `output/act/run01/lift/best_loss.pt`，从项目根目录运行。独立的评估机器只需要项目代码、依赖和该权重。无窗口 Linux 可先设置 `MUJOCO_GL=egl`。
 
 ```bash
 python -m pip install -r requirements-train.txt -r requirements.txt
@@ -302,10 +287,14 @@ training/
   trainer.py            训练循环、验证与断点续训
   checkpoint.py         权重保存、加载与部署协议校验
   runtime.py            硬件环境与 CUDA 同步计时
-  selection.py          历史闭环选模配方的支持代码
+
 configs/                act.yaml、diffusion.yaml、flow_matching.yaml
 evaluation/
   rollout.py            闭环评估命令入口
+  sweep.py              周期权重验证与逐轮结果表
+  select.py             按验证成功率选权重
+  protocols/            仿真验证与最终测试配置
+experiments/            仿真训练编排、逐组图表和最终测试
   archive.py            校验整组结果并打包录像、轨迹、配置与指标
   runner.py             调度仿真进程与批量策略推理
   sim_worker.py         逐拍执行动作、调用裁判并录制单局

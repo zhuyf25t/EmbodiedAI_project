@@ -16,7 +16,8 @@ from contracts import CONTROL_HZ, SCENE_VERSION
 from demos.split import sensors
 from evaluation.rollout import parse_args
 from policies.act.policy import ACT, ModelConfig
-from training.checkpoint import inference_checkpoint, validate_checkpoint
+from training.checkpoint import inference_checkpoint
+from evaluation.checks import validate_checkpoint
 
 
 def fixture(task):
@@ -36,7 +37,9 @@ class RolloutTest(unittest.TestCase):
     def test_defaults_and_independent_test_seeds(self):
         args = parse_args(["--out", "run01", "--task", "sort"])
         self.assertEqual((args.seed, args.seed + args.episodes - 1, args.episodes, args.workers), (1000, 1099, 100, 10))
-        self.assertEqual(args.max_ticks, 1000)
+        self.assertIsNone(args.max_ticks)
+        from scene.tasks import TASKS
+        self.assertTrue(all(task.max_steps == 1000 for task in TASKS.values()))
         saved = fixture("sort")
         self.assertEqual(validate_checkpoint(saved, "sort", range(1000, 1100)).state_dim, 12)
         for seed in (0, 3):

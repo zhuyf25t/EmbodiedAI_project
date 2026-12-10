@@ -9,12 +9,13 @@ EXECUTION_HORIZON = 8
 
 
 class SimPool(AbstractContextManager):
-    def __init__(self, workers, image_hw, task, directory, *, n_obs_steps=1, max_ticks=None):
+    def __init__(self, workers, image_hw, task, directory, *, n_obs_steps=1, max_ticks=None, video_seeds=None):
         if workers < 1:
             raise ValueError("workers must be positive")
         self.workers, self.image_hw = workers, image_hw
         self.task, self.directory = task, directory
         self.n_obs_steps, self.max_ticks = n_obs_steps, max_ticks
+        self.video_seeds = video_seeds
         self.slots = []
 
     def __enter__(self):
@@ -23,7 +24,7 @@ class SimPool(AbstractContextManager):
         try:
             for _ in range(self.workers):
                 parent, child = ctx.Pipe()
-                args = (child, self.task, self.image_hw, self.directory, self.n_obs_steps, self.max_ticks)
+                args = (child, self.task, self.image_hw, self.directory, self.n_obs_steps, self.max_ticks, self.video_seeds)
                 proc = ctx.Process(target=run_worker, args=args)
                 proc.start()
                 child.close()

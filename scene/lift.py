@@ -8,7 +8,7 @@ import numpy as np
 class Lift:
     prompt = "用右臂抓住红块，将其抬离桌面至少 5 cm。"
     model_file = Path(__file__).parent / "assets" / "so101" / "lift.xml"
-    max_steps = 120
+    max_steps = 1000
     height_threshold = 0.05
     colors = ("red",)
     carry_height = .075

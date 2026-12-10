@@ -55,7 +55,7 @@ class ACT(Policy):
         self.register_buffer("rgb_mean", torch.tensor([.485, .456, .406]).view(1, 1, 3, 1, 1))
         self.register_buffer("rgb_std", torch.tensor([.229, .224, .225]).view(1, 1, 3, 1, 1))
 
-    selection_rule = "lowest held-out L1 + 10 * KL, earliest epoch on tie"
+    loss_rule = "lowest held-out L1 + 10 * KL, earliest epoch on tie"
 
     def optimizer_groups(self, schedule):
         return [

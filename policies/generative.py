@@ -32,7 +32,7 @@ class ChunkConfig:
 
 class ChunkPolicy(Policy):
     samples_action_noise = True
-    selection_rule = "lowest held-out EMA MSE, earliest epoch on tie"
+    loss_rule = "lowest held-out EMA MSE, earliest epoch on tie"
 
     def __init__(self, cfg, *, pretrained):
         super().__init__()

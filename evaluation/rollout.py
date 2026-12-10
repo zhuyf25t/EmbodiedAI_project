@@ -1,16 +1,16 @@
 """Evaluate a full-frame imitation policy and record each closed-loop episode."""
 import argparse
-import hashlib
 from pathlib import Path
 from tempfile import mkdtemp
-from time import perf_counter
+from .protocol import PROTOCOLS, independent, read_protocol
 
 
-from .runner import SimPool
-from .metrics import save_success_plot, summary
+from .sweep import evaluate_checkpoint
+from .select import checkpoint_path
+from .metrics import save_success_plot
 from training.files import atomic_json
 from collection.batch import batch_name
-from training.checkpoint import load_policy
+
 
 
 def parse_args(argv=None):
@@ -22,14 +22,27 @@ def parse_args(argv=None):
     parser.add_argument("--policy", choices=sorted(POLICIES), help="Named experiment policy (default act)")
     parser.add_argument("--policy-seed", type=int, default=42, help="Base seed for action sampling")
     parser.add_argument("--seed", type=int, default=1000, help="First test seed (default 1000)")
-    parser.add_argument("--max-ticks", type=int, default=1000, help="Control ticks per episode (default 1000)")
+    parser.add_argument("--max-ticks", type=int, default=None, help="Override the task time limit")
     parser.add_argument("--episodes", type=int, default=100, help="Number of test seeds (default 100)")
     parser.add_argument("--threads", "--workers", dest="workers", type=int, default=10,
                         help="Parallel simulation processes (default 10)")
     # Compatibility with the original Lift-only command that accepted a file and output path.
     parser.add_argument("--checkpoint", type=Path, help="Load an explicit full-frame policy checkpoint")
     parser.add_argument("--video", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--protocol", type=Path)
+    parser.add_argument("--video-seeds", type=int)
+    parser.add_argument("--checkpoint-kind", choices=("best_loss", "last", "every", "rollout_best"), default="best_loss")
+    parser.add_argument("--epoch", type=int)
+    initial, _ = parser.parse_known_args(argv)
+    if initial.protocol:
+        protocol = read_protocol(initial.protocol)
+        parser.set_defaults(seed=protocol["seed_start"], **{k: protocol[k] for k in
+                            ("episodes", "workers", "max_ticks", "video_seeds", "policy_seed")})
     args = parser.parse_args(argv)
+    if args.video_seeds is None:
+        args.video_seeds = args.episodes
+    if args.video_seeds < 0:
+        parser.error("--video-seeds must be nonnegative")
     if args.archive_dir is not None and args.checkpoint is not None:
         parser.error("--archive-dir needs a named training run (--out, --task, --policy)")
     if args.max_ticks is not None and args.max_ticks < 1:
@@ -49,7 +62,7 @@ def parse_args(argv=None):
 def evaluate(args):
     if args.checkpoint is None:
         policy = args.policy or "act"
-        checkpoint = Path("output") / policy / args.out / args.task / "best.pt"
+        checkpoint = checkpoint_path(Path("output") / policy / args.out / args.task, args.checkpoint_kind, args.epoch)
         base = Path("output/eval") / args.out / args.task
     else:
         checkpoint = args.checkpoint
@@ -57,38 +70,17 @@ def evaluate(args):
     if not checkpoint.is_file():
         raise FileNotFoundError(f"Missing policy checkpoint: {checkpoint}")
 
-    import torch
-    from training.runtime import environment
-
-    # Read the hash and the parameters from the same open file if training publishes a new best.
-    with checkpoint.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        stream.seek(0)
-        saved = torch.load(stream, map_location="cpu", weights_only=True)
-    policy = saved["protocol"].get("policy_type", saved.get("policy_type", "act"))
-    requested = (args.policy or "act") if args.checkpoint is None else args.policy
-    if requested is not None and requested != policy:
-        raise ValueError(f"Requested {requested}, checkpoint contains {policy}")
-    task = args.task or saved["protocol"]["task"]
-    seeds = range(args.seed, args.seed + args.episodes)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_policy(saved, task, seeds, device)
-    cfg = model.cfg
+    protocol = dict(seed_start=args.seed, episodes=args.episodes, policy_seed=args.policy_seed, workers=args.workers,
+                    max_ticks=args.max_ticks, video_seeds=args.video_seeds)
+    if args.protocol:
+        other = "sim_test.yaml" if args.protocol.name == "sim_val.yaml" else "sim_val.yaml"
+        independent(protocol, read_protocol(PROTOCOLS / other))
     base.mkdir(parents=True, exist_ok=True)
-    directory = Path(mkdtemp(dir=base, prefix=f"seeds-{seeds[0]}-{seeds[-1]}-"))
-    workers = min(args.workers, len(seeds))
-    horizon = saved["protocol"]["execution_horizon"]
-    print(f"{task} | {checkpoint} | {device} | {workers} workers | {directory}", flush=True)
-    max_ticks = args.max_ticks
-    started = perf_counter()
-    with SimPool(workers, cfg.image_hw, task, directory, n_obs_steps=cfg.n_obs_steps, max_ticks=max_ticks) as pool:
-        episodes = pool.evaluate(model, seeds, device, horizon, policy_seed=args.policy_seed)
-    report = summary(episodes, max_ticks=max_ticks)
-    report.update(task=task, policy=policy, policy_seed=args.policy_seed, hardware=environment(device),
-                  rollout_wall_seconds=perf_counter() - started, inference=pool.inference,
-                  seed_start=seeds[0], seed_end=seeds[-1], workers=workers,
-                  epoch=saved["epoch"], checkpoint_sha256=digest, protocol=saved["protocol"],
-                  max_ticks=max_ticks, videos=[e["video"] for e in episodes])
+    directory = Path(mkdtemp(dir=base, prefix=f"seeds-{args.seed}-{args.seed + args.episodes - 1}-"))
+    report = evaluate_checkpoint(checkpoint, args.task, protocol, directory)
+    if args.policy and report["policy"] != args.policy:
+        raise ValueError("Checkpoint policy differs from request")
+    report["checkpoint_kind"] = args.checkpoint_kind
     save_success_plot(report, directory / "success_by_tick.png")
     atomic_json(directory / "summary.json", report)
     print(f"{directory}: {report['successes']}/{report['total']} = {report['success_rate']:.1%}", flush=True)

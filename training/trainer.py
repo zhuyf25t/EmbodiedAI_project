@@ -53,7 +53,7 @@ def datasets(batch, task, cfg, *, frozen=None):
     return {**split, "stats": train.stats}, train, validation
 
 
-def train(args, device):
+def train(args, device, on_checkpoint=None):
     import torch
     from torch.utils.data import DataLoader
     from demos.sampling import uniform_sampler
@@ -103,15 +103,16 @@ def train(args, device):
     protocol = dict(scene_version=SCENE_VERSION, task=args.task, cameras=list(cameras), joint_names=list(joints),
                     fps=CONTROL_HZ, chunk_size=cfg.chunk_size, execution_horizon=horizon,
                     validation_seeds=[r["seed"] for r in split["validation"]],
-                    best_by=policy_class.selection_rule)
-    selection = args.recipe.get("selection")
+                    best_by=policy_class.loss_rule)
+    plan = args.recipe.get("checkpoints", {"keep": ["last", "best_loss"], "every": 5})
+    keep = plan["keep"]
+    interval = plan.get("every")
+    if (not isinstance(keep, list) or not keep or len(set(keep)) != len(keep)
+            or set(keep) - {"last", "best_loss", "every"}
+            or ("every" in keep and (type(interval) is not int or interval < 1))):
+        raise ValueError("Invalid checkpoint configuration")
     if getattr(policy_class, "samples_action_noise", False) and not schedule.get("ema_decay"):
         raise ValueError("DP and FM require EMA weights for validation and deployment")
-    if selection:
-        from .selection import closed_loop_validation, selection_seeds
-        protocol["selection_seeds"] = selection_seeds(selection, split)
-        protocol["selection"] = selection
-        protocol["best_by"] = "highest closed-loop validation success rate, earliest epoch on tie"
     if not args.resume:
         out.mkdir(parents=True, exist_ok=False)
     with FileLock(out / ".training.lock", timeout=0):
@@ -124,6 +125,11 @@ def train(args, device):
         recipe = {**args.recipe, "policy_type": args.policy, "preprocessing": "standard",
                   "sampling": "uniform", "training": {**schedule, "batch_size": args.batch_size,
                   "workers": args.workers, "epochs": args.epochs}}
+        identity = Path("ops/source.json")
+        if identity.is_file():
+            source = read_json(identity)
+            recipe["code_revision"] = source["base_commit"]
+            recipe["source_archive_sha256"] = source["tar_sha256"]
         last = out / "last.pt"
         saved = torch.load(last, map_location="cpu", weights_only=True) if args.resume and last.is_file() else None
         pretrained = args.recipe.get("pretrained_backbone", not args.no_pretrained)
@@ -142,7 +148,7 @@ def train(args, device):
             if (old_protocol != protocol or asdict(old_config) != config or saved["stats"] != train_set.stats
                     or saved["training_data"] != split["train"] or saved["validation_data"] != split["validation"]):
                 raise ValueError("Checkpoint differs from the frozen training snapshot")
-        elif args.resume and (out / "best.pt").exists():
+        elif args.resume:
             raise FileNotFoundError("last.pt is missing from this experiment")
 
         decay = schedule.get("ema_decay")
@@ -152,10 +158,19 @@ def train(args, device):
         optimizer = torch.optim.AdamW(model.optimizer_groups(schedule), weight_decay=schedule["weight_decay"])
         if args.resume and recipe_path.exists():
             before = read_json(recipe_path)
+            if before.get("checkpoints", plan) != plan:
+                raise ValueError("Resume requires the same checkpoint settings")
             for key in ("lr", "backbone_lr", "weight_decay", "grad_clip", "ema_decay"):
                 if before["training"].get(key) != schedule.get(key):
                     raise ValueError(f"Resume requires the original {key}")
         atomic_json(recipe_path, recipe)
+        def write_runtime(epoch, best_epoch, best, timing, train_seconds, peak):
+            atomic_json(out / "runtime.json", dict(policy=args.policy, task=args.task, epoch=epoch, best_epoch=best_epoch,
+                       best_score=best, best_by=protocol["best_by"],
+                       timing=timing, hardware=hardware, session_start_utc=started_utc, updated_utc=utc_now(),
+                       batch_size=args.batch_size, training_ticks=len(train_set), validation_ticks=len(val_set),
+                       train_seed=42, epoch_train_seconds=train_seconds, peak_cuda_allocated_bytes=peak))
+
         first, best, best_epoch = 1, None, 0
         timing = dict(first_timed_epoch=1, train_seconds=0., validation_seconds=0., wall_seconds=0.)
         if saved is not None:
@@ -170,16 +185,27 @@ def train(args, device):
             first = saved["epoch"] + 1
             best = saved.get("best_score", saved.get("best_loss"))
             best_epoch = saved["best_epoch"]
-            if best_epoch == saved["epoch"]:
-                save_checkpoint(out / "best.pt", inference_checkpoint(saved))
-            elif best_epoch and not (out / "best.pt").is_file():
-                raise FileNotFoundError("Missing earlier best.pt")
+            if "best_loss" in keep and best_epoch == saved["epoch"]:
+                save_checkpoint(out / "best_loss.pt", inference_checkpoint(saved))
+            if "best_loss" in keep and not (out / "best_loss.pt").is_file():
+                raise FileNotFoundError("Missing earlier best_loss.pt")
+            if "every" in keep and (saved["epoch"] % interval == 0 or saved["epoch"] == args.epochs):
+                candidate = out / f"ckpt_epoch_{saved['epoch']:03d}.pt"
+                if not candidate.is_file():
+                    save_checkpoint(candidate, inference_checkpoint(saved))
+                if on_checkpoint:
+                    on_checkpoint(candidate, saved["epoch"], dict(validation=saved["validation"],
+                                  policy_type=args.policy, task=args.task))
             timing = saved.get("timing", {**timing, "first_timed_epoch": first})
             runtime_file = out / "runtime.json"
             if runtime_file.exists():
                 previous = read_json(runtime_file)
                 if previous["epoch"] == saved["epoch"]:
                     timing = previous["timing"]
+            if not runtime_file.exists() or read_json(runtime_file)["epoch"] != saved["epoch"]:
+                epoch_log = read_json(out / f"epoch_{saved['epoch']:03d}.json")
+                write_runtime(saved["epoch"], best_epoch, best, timing, epoch_log["train_seconds"],
+                              epoch_log["peak_cuda_allocated_bytes"])
             del saved
 
         previous_wall = timing["wall_seconds"]
@@ -205,44 +231,32 @@ def train(args, device):
             train_seconds, validation_seconds = trained - begin, validated - trained
             timing["train_seconds"] += train_seconds
             timing["validation_seconds"] += validation_seconds
-            rollout = None
-            if selection:
-                if epoch % selection["interval"] == 0 or epoch == args.epochs:
-                    rollout = closed_loop_validation(validation_model, args.task, protocol["selection_seeds"],
-                                                     device, horizon, selection)
-                    if best is None or rollout["success_rate"] > best:
-                        best, best_epoch = rollout["success_rate"], epoch
-            elif best is None or validation["loss"] < best:
+            if best is None or validation["loss"] < best:
                 best, best_epoch = validation["loss"], epoch
-            selected_at = timestamp(device)
-            selection_seconds = selected_at - validated if rollout is not None else 0.
-            timing["selection_seconds"] = timing.get("selection_seconds", 0.) + selection_seconds
-            timing["wall_seconds"] = previous_wall + selected_at - started
+            timing["wall_seconds"] = previous_wall + validated - started
             weights = dict(epoch=epoch, config=config, protocol=protocol, model=model.state_dict(),
                            stats=train_set.stats, training_data=split["train"], validation=validation)
-            if rollout is not None:
-                weights["closed_loop_validation"] = {k: rollout[k] for k in ("successes", "total", "success_rate")}
             if ema is not None:
                 weights.update(ema_model=ema.module.state_dict(), ema_updates=int(ema.n_averaged))
             peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
             epoch_record = dict(epoch=epoch, training=training, validation=validation, train_seconds=train_seconds,
                                 validation_seconds=validation_seconds, train_samples_per_second=len(train_set)/train_seconds,
-                                peak_cuda_allocated_bytes=peak, hardware=hardware, closed_loop_validation=rollout,
-                                selection_seconds=selection_seconds)
+                                peak_cuda_allocated_bytes=peak, hardware=hardware)
             atomic_json(out / f"epoch_{epoch:03d}.json", epoch_record)
-            if not selection:
-                weights["best_loss"] = best  # Existing ACT training checkpoints expose this field.
-            save_checkpoint(last, dict(**weights, validation_data=split["validation"], optimizer=optimizer.state_dict(),
-                                       best_score=best, best_epoch=best_epoch, rng=torch.get_rng_state(), timing=timing,
-                                       cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None))
-            if epoch == best_epoch:
-                save_checkpoint(out / "best.pt", inference_checkpoint(weights))
+            weights["best_loss"] = best
+            if "last" in keep:
+                save_checkpoint(last, dict(**weights, validation_data=split["validation"], optimizer=optimizer.state_dict(),
+                                           best_score=best, best_epoch=best_epoch, rng=torch.get_rng_state(), timing=timing,
+                                           cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None))
+            if "best_loss" in keep and epoch == best_epoch:
+                save_checkpoint(out / "best_loss.pt", inference_checkpoint(weights))
+            if "every" in keep and (epoch % interval == 0 or epoch == args.epochs):
+                candidate = out / f"ckpt_epoch_{epoch:03d}.pt"
+                save_checkpoint(candidate, inference_checkpoint(weights))
+                if on_checkpoint:
+                    on_checkpoint(candidate, epoch, dict(validation=validation, task=args.task, policy_type=args.policy))
             timing["wall_seconds"] = previous_wall + timestamp(device) - started
-            atomic_json(out / "runtime.json", dict(policy=args.policy, task=args.task, epoch=epoch, best_epoch=best_epoch,
-                       best_score=best, best_by=protocol["best_by"],
-                       timing=timing, hardware=hardware, session_start_utc=started_utc, updated_utc=utc_now(),
-                       batch_size=args.batch_size, training_ticks=len(train_set), validation_ticks=len(val_set),
-                       train_seed=42, epoch_train_seconds=train_seconds, peak_cuda_allocated_bytes=peak))
+            write_runtime(epoch, best_epoch, best, timing, train_seconds, peak)
             print(f"epoch {epoch}/{args.epochs}  train {training['loss']:.5f}  "
                   f"val {validation['loss']:.5f}  best score {best} (epoch {best_epoch})  "
                   f"train {train_seconds:.1f}s  val {validation_seconds:.1f}s", flush=True)

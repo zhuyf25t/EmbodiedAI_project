@@ -37,14 +37,14 @@ class ObservationHistory:
                     obs_pad=np.arange(len(frames)) < missing, task=task, prompt=prompt)
 
 
-def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=1, max_ticks=None):
+def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=1, max_ticks=None, film=True):
     obs, judge = env.reset(seed=seed)
     if max_ticks is not None:
         env.tick_limit = max_ticks
     history = ObservationHistory(n_obs_steps)
     history.append(*policy_input(obs, env.camera_names, image_hw))
     trace = []
-    partial = directory / f"seed-{seed}.partial.mp4" if directory is not None else None
+    partial = directory / f"seed-{seed}.partial.mp4" if directory is not None and film else None
     video = TaskVideo(partial, env.camera_names) if partial is not None else None
     hit = bool(judge.get("success", False))
     try:
@@ -64,8 +64,9 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=
                     target = JointPositions(tuple(np.clip(predicted, *limits.T)))
                     obs, _, hit, timeout, judge = env.step(target)
                     history.append(*policy_input(obs, env.camera_names, image_hw))
-                    if video is not None:
+                    if directory is not None:
                         trace.append(dict(tick=obs.frame_no, action=target.values, **judge))
+                    if video is not None:
                         video.add(obs.images, f"{task} | seed {seed} | tick {obs.frame_no}", judge)
                     if hit or timeout:
                         break
@@ -75,6 +76,8 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=
         record = dict(seed=seed, success=hit, reason="success" if hit else "timeout",
                       ticks=env.frame_no, final_judge=judge)
         if partial is None:
+            if directory is not None:
+                atomic_json(directory / f"seed-{seed}.json", dict(**record, trace=trace))
             pipe.send(("ok", (None, record)))
             return True
         frames, _ = imageio_ffmpeg.count_frames_and_secs(partial)
@@ -99,7 +102,7 @@ def run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps=
             partial.unlink(missing_ok=True)
 
 
-def run_worker(pipe, task, image_hw, directory, n_obs_steps=1, max_ticks=None):
+def run_worker(pipe, task, image_hw, directory, n_obs_steps=1, max_ticks=None, video_seeds=None):
     try:
         cv2.setNumThreads(1)
         with TabletopEnv(TASKS[task]) as env:
@@ -112,7 +115,8 @@ def run_worker(pipe, task, image_hw, directory, n_obs_steps=1, max_ticks=None):
                     break
                 if command != "reset":
                     raise ValueError(f"Expected reset, got {command}")
-                if not run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps, max_ticks):
+                if not run_episode(pipe, env, task, seed, image_hw, directory, limits, n_obs_steps, max_ticks,
+                                   film=video_seeds is None or seed in video_seeds):
                     break
     except (EOFError, BrokenPipeError):
         pass
