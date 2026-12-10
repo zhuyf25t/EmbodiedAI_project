@@ -7,6 +7,7 @@ import torch
 from torch.utils.data import default_collate
 
 from .images import resize_rgb
+from .frame_cache import mapped
 
 
 def history_indices(tick, count):
@@ -40,13 +41,21 @@ class EpisodeWindows:
         ep = bisect_right(self.ends, index)
         tick = index - (self.ends[ep - 1] if ep else 0)
         indices, obs_pad = history_indices(tick, self.cfg.n_obs_steps)
-        with h5py.File(self.paths[ep], "r") as f:
-            images = f["observations/images"]
-            rgb = np.stack([[resize_rgb(images[name][t], self.cfg.image_hw)
-                             for name in self.cfg.cameras] for t in indices])
+        if self.cached:
+            rgb = np.stack([[mapped(self.cached[ep][name])[t] for name in self.cfg.cameras] for t in indices])
+        else:
+            with h5py.File(self.paths[ep], "r") as f:
+                images = f["observations/images"]
+                rgb = np.stack([[resize_rgb(images[name][t], self.cfg.image_hw)
+                                 for name in self.cfg.cameras] for t in indices])
         chunk = np.zeros((self.cfg.chunk_size, self.cfg.state_dim), np.float32)
         labels = self.actions[ep][tick:tick + self.cfg.chunk_size]
         chunk[:len(labels)] = labels
-        return dict(images=rgb.transpose(0, 1, 4, 2, 3), state=self.states[ep][indices],
-                    obs_pad=obs_pad, action=chunk, pad=np.arange(len(chunk)) >= len(labels),
-                    task=self.task, prompt=self.prompts[ep])
+        if self.cfg.pad_mode == "replicate":
+            chunk[len(labels):] = labels[-1]
+        row = dict(images=rgb.transpose(0, 1, 4, 2, 3), state=self.states[ep][indices],
+                   obs_pad=obs_pad, action=chunk)
+        if self.cfg.pad_mode == "zero":
+            row["pad"] = np.arange(len(chunk)) >= len(labels)
+        row.update(task=self.task, prompt=self.prompts[ep])
+        return row

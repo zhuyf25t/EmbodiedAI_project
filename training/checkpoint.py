@@ -35,9 +35,9 @@ def validate_checkpoint(saved):
     import numpy as np
     from policies.registry import policy_classes
 
-    check_standard(saved)
     protocol = saved["protocol"]
     config_class, _ = policy_classes(protocol.get("policy_type", saved.get("policy_type", "act")))
+    check_standard(saved)
     cfg = config_class(**saved["config"])
     cameras, joints = tuple(protocol["cameras"]), tuple(protocol["joint_names"])
     horizon = protocol["execution_horizon"]
@@ -47,10 +47,14 @@ def validate_checkpoint(saved):
             or protocol["fps"] <= 0 or cfg.chunk_size != protocol["chunk_size"]
             or type(horizon) is not int or not 1 <= horizon <= cfg.chunk_size):
         raise ValueError("Checkpoint and environment protocols differ")
-    for key in ("state_mean", "state_std", "action_mean", "action_std"):
+    minmax = getattr(cfg, "normalization", "zscore") == "minmax"
+    keys = ("state_min","state_max","action_min","action_max") if minmax else ("state_mean", "state_std", "action_mean", "action_std")
+    for key in keys:
         value = np.asarray(saved["stats"][key])
         if value.shape != (len(joints),) or not np.isfinite(value).all() or (key.endswith("_std") and np.any(value <= 0)):
             raise ValueError(f"Invalid checkpoint normalization: {key}")
+    if minmax and any(np.any(np.asarray(saved["stats"][k+"_max"]) < saved["stats"][k+"_min"]) for k in ("state","action")):
+        raise ValueError("Invalid checkpoint minmax range")
     return cfg
 
 

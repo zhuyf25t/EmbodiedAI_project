@@ -1,10 +1,7 @@
-"""Shared ImageNet backbone and full-frame camera feature extraction."""
+"""Turn ACT camera and history features into Transformer tokens."""
 import math
 
 import torch
-from torch import nn
-from torchvision.models import ResNet18_Weights, resnet18
-from torchvision.ops.misc import FrozenBatchNorm2d
 
 
 def sine_1d(position, dim):
@@ -25,12 +22,6 @@ def sine_2d(height, width, dim, device):
     x = (torch.arange(width, device=device) + 0.5) / width * 2 * math.pi
     yy, xx = torch.meshgrid(y, x, indexing="ij")
     return torch.cat((sine_1d(yy, dim // 2), sine_1d(xx, dim // 2)), -1).reshape(-1, dim)
-
-
-def camera_backbone(pretrained):
-    weights = ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
-    model = resnet18(weights=weights, norm_layer=FrozenBatchNorm2d)
-    return nn.Sequential(*list(model.children())[:-2])
 
 
 def camera_tokens(images, mean, std, backbone, projection, camera_pos, visual_type=None):

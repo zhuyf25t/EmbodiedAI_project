@@ -1,0 +1,31 @@
+policy_type: flow_matching_cnn
+model:
+  image_hw: [240, 320]
+  crop_hw: [216, 288]
+  chunk_size: 32
+  n_obs_steps: 1
+  pad_mode: replicate
+  normalization: minmax
+  down_dims: [256, 512, 1024]
+  kernel_size: 5
+  n_groups: 8
+  time_embed_dim: 128
+  keypoints: 32
+  inference_steps: 10
+training:
+  epochs: 200
+  batch_size: 64
+  grad_accum: 1
+  workers: 8
+  lr: 0.0001
+  backbone_lr: 0.00001
+  betas: [0.95, 0.999]
+  weight_decay: 0.000001
+  warmup_steps: 500
+  lr_schedule: cosine
+  grad_clip: 1.0
+  ema_decay: 0.995
+execution_horizon: 8
+checkpoints:
+  keep: [last, best_loss, every]
+  every: 10

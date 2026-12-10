@@ -10,6 +10,7 @@ from contracts import CONTROL_HZ, SCENE_VERSION
 from .normalization import normalize_episodes
 from .split import sensors
 from .windows import EpisodeWindows
+from .frame_cache import cache_directory, prepare_camera
 
 
 class Demonstrations(EpisodeWindows, Dataset):
@@ -21,6 +22,9 @@ class Demonstrations(EpisodeWindows, Dataset):
         if tuple(cfg.cameras) != cameras or cfg.state_dim != len(joints):
             raise ValueError(f"Model sensors differ from task {task}")
         batch = Path(batch).resolve()
+        self.cached = []
+        cache = (cache_directory(batch, file_digest(batch/"manifest.json"), cfg.image_hw)
+                 if getattr(cfg, "normalization", "zscore") == "minmax" else None)
         for r in records:
             path = (batch / r["hdf5"]).resolve()
             ticks, seed, home = r["ticks"], r["seed"], r["home_end_frame"]
@@ -43,10 +47,13 @@ class Demonstrations(EpisodeWindows, Dataset):
                     images = f[f"observations/images/{cam}"]
                     if images.shape != (ticks, 480, 640, 3) or images.dtype != np.uint8:
                         raise ValueError(f"Invalid {cam} images: {path}")
+                if cache is not None:
+                    self.cached.append({cam: prepare_camera(cache, r["sha256"], cam, f[f"observations/images/{cam}"], cfg.image_hw)
+                                        for cam in cameras})
             self.paths.append(path)
             self.states.append(state)
             self.actions.append(action)
         if not self.paths:
             raise ValueError("Empty episode split")
         self.ends = np.cumsum([len(s) for s in self.states]).tolist()
-        self.stats = normalize_episodes(self.states, self.actions, stats)
+        self.stats = normalize_episodes(self.states, self.actions, stats, getattr(cfg, "normalization", "zscore"))

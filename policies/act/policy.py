@@ -3,9 +3,9 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
-from policies.encoder import camera_backbone, camera_tokens, history_tokens, sine_1d
-
+from policies.backbones.resnet import camera_backbone
 from policies.base import Policy
+from .encoder import camera_tokens, history_tokens, sine_1d
 from .transformer import DecoderLayer, EncoderLayer
 
 KL_WEIGHT = 10.0
@@ -26,8 +26,12 @@ class ModelConfig:
     latent_dim: int = 32
     dropout: float = 0.1
     n_obs_steps: int = 1
+    pad_mode: str = "zero"
+    normalization: str = "zscore"
 
     def __post_init__(self):
+        if (self.pad_mode,self.normalization) != ("zero","zscore"):
+            raise ValueError("ACT expects zero padding and z-score statistics")
         if type(self.n_obs_steps) is not int or self.n_obs_steps < 1:
             raise ValueError('n_obs_steps must be a positive integer')
 

@@ -19,12 +19,12 @@ class ArchiveTest(unittest.TestCase):
             (training / "last.pt").write_bytes(b"resumable model")
             atomic_json(training / "recipe.json", {"training": {"epochs": 1}})
             atomic_json(training / "training_data.json", {"train": [], "validation": []})
-            atomic_json(training / "runtime.json", dict(policy="diffusion", task="lift", best_epoch=1, epoch=1))
+            atomic_json(training / "runtime.json", dict(policy="diffusion_cnn", task="lift", best_epoch=1, epoch=1))
             atomic_json(training / "epoch_001.json", dict(epoch=1, training={"loss": 2}, validation={"loss": 1},
                         train_seconds=2, validation_seconds=1, train_samples_per_second=8, peak_cuda_allocated_bytes=1))
             episode = dict(seed=1000, success=False, ticks=2, reason="timeout", video_frames=3,
                            video="seed-1000-failure.mp4")
-            atomic_json(rollout / "summary.json", dict(policy="diffusion", task="lift", episodes=[episode],
+            atomic_json(rollout / "summary.json", dict(policy="diffusion_cnn", task="lift", episodes=[episode],
                         epoch=1, seed_start=1000, seed_end=1000, total=1, successes=0, success_rate=0,
                         success_by_tick=[], policy_seed=42, workers=1, max_ticks=2, hardware={},
                         inference={}, rollout_wall_seconds=1, checkpoint_sha256=file_digest(training / "best.pt")))
@@ -38,7 +38,7 @@ class ArchiveTest(unittest.TestCase):
                 self.assertEqual(archive.read("rollout/" + episode["video"]), b"encoded media")
                 self.assertIn("rollout/seed-1000.json", archive.namelist())
                 self.assertFalse(any(name.endswith(".pt") for name in archive.namelist()))
-            metadata = read_json(downloads / "records/diffusion-lift.json")
+            metadata = read_json(downloads / "records/diffusion_cnn-lift.json")
             self.assertEqual(metadata["checkpoint_bytes"]["best.pt"], len(b"selected model"))
             trace.unlink()
             with self.assertRaises(FileNotFoundError):

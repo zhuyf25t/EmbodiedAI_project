@@ -6,8 +6,8 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import PercentFormatter
 from training.files import atomic_json, read_json
 
-POLICIES = ("act", "diffusion", "flow_matching")
-COLORS = {"act": "#2d61a5", "diffusion": "#c26314", "flow_matching": "#14795f"}
+POLICIES = ("act", "diffusion_cnn", "flow_matching_cnn")
+COLORS = {"act": "#2d61a5", "diffusion_cnn": "#c26314", "flow_matching_cnn": "#14795f"}
 
 
 def write_csv(path, rows):
@@ -50,7 +50,8 @@ def report(out, task, policy):
     left.set(xlabel="Epoch",ylabel="Validation success",ylim=(0,1.02))
     left.yaxis.set_major_formatter(PercentFormatter(1))
     right.plot([e["epoch"] for e in curve],[e["train_loss"] for e in curve],label="Training",color="#808080")
-    right.plot([e["epoch"] for e in curve],[e["val_loss"] for e in curve],label="Validation (EMA)",color=COLORS[policy])
+    weights = "EMA" if recipe["training"].get("ema_decay") is not None else "online"
+    right.plot([e["epoch"] for e in curve],[e["val_loss"] for e in curve],label=f"Validation ({weights})",color=COLORS[policy])
     right.set(xlabel="Epoch",ylabel="Loss")
     right.legend()
     fig.suptitle(f"{task.title()} / {policy}  |  {val[0]['total']} validation episodes per checkpoint")
@@ -65,7 +66,7 @@ def report(out, task, policy):
     if all((base/f"{p}.json").is_file() for p in POLICIES):
         rows=[read_json(base/f"{p}.json") for p in POLICIES]
         splits=[read_json(Path("output")/p/out/task/"training_data.json") for p in POLICIES]
-        if any(s[k]!=splits[0][k] for s in splits for k in ("train","validation","stats")):
+        if any(s[k]!=splits[0][k] for s in splits for k in ("train","validation")) or splits[1]["stats"] != splits[2]["stats"]:
             raise ValueError("Task policies used different training data")
         write_csv(base/"summary.csv",rows)
         for key,label in (("success_rate","Validation success"),("val_loss","Validation loss (algorithm-specific)")):

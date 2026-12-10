@@ -36,8 +36,15 @@ class CheckpointKeepTest(unittest.TestCase):
                            return_value=nn.Sequential(nn.Conv2d(3,512,1), nn.AdaptiveAvgPool2d(1))):
                     train(parse_args(cmd + ["--config","config.json"]), torch.device("cpu"), observe)
                 run = Path("output/act/trial/lift")
+                last = torch.load(run / "last.pt", weights_only=True)
+                self.assertNotIn("ema_decay", recipe["training"])
+                self.assertNotIn("ema_model", last)
+                self.assertNotIn("ema_updates", last)
                 names = {p.name for p in run.glob("*.pt")}
                 if "every" in keep:
+                    exported = torch.load(run / "ckpt_epoch_010.pt", weights_only=True)
+                    for key, value in last["model"].items():
+                        torch.testing.assert_close(value, exported["model"][key])
                     self.assertEqual(calls, [5,10])
                     self.assertEqual(names, {"last.pt","best_loss.pt","ckpt_epoch_005.pt","ckpt_epoch_010.pt"})
                 else:

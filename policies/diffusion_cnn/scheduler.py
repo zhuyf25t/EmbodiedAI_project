@@ -12,10 +12,10 @@ def cosine_alpha_bar(steps):
 
 
 def inference_timesteps(training_steps, sampling_steps):
-    if sampling_steps == 1:
-        return (training_steps - 1,)
-    # Leading DDIM spacing, e.g. 90, 80, ..., 0 for 100/10.
-    return tuple(i * training_steps // sampling_steps for i in reversed(range(sampling_steps)))
+    if not 1 <= sampling_steps <= training_steps:
+        raise ValueError("Expected 1 <= sampling_steps <= training_steps")
+    return tuple(round(i * training_steps / sampling_steps) - 1 for i in range(sampling_steps, 0, -1))
+
 
 
 def add_noise(actions, noise, alpha):
@@ -23,7 +23,7 @@ def add_noise(actions, noise, alpha):
 
 
 def ddim_step(chunk, predicted_noise, alpha, previous_alpha):
-    clean = (chunk - (1 - alpha).sqrt() * predicted_noise) / alpha.sqrt()
+    clean = ((chunk - (1 - alpha).sqrt() * predicted_noise) / alpha.sqrt()).clamp(-1, 1)
     if previous_alpha is None:
         return clean
     return previous_alpha.sqrt() * clean + (1 - previous_alpha).sqrt() * predicted_noise

@@ -10,7 +10,8 @@ from .files import atomic_json, read_json
 from .runtime import environment, timestamp, utc_now
 
 
-def run_epoch(model, loader, device, optimizer=None, *, grad_clip=1.0, ema=None):
+def run_epoch(model, loader, device, optimizer=None, *, grad_clip=1.0, ema=None,
+              grad_accum=1, before_update=None):
     import torch
 
     training = optimizer is not None
@@ -18,17 +19,30 @@ def run_epoch(model, loader, device, optimizer=None, *, grad_clip=1.0, ema=None)
     fixed_noise = None if training else torch.Generator(device=device).manual_seed(42)
     sums, counts = {}, {}
     with torch.set_grad_enabled(training):
-        for sample in loader:
+        examples = 0
+        for i, sample in enumerate(loader):
             batch = {k: v.to(device, non_blocking=True) if torch.is_tensor(v) else v
                      for k, v in sample.items()}
             metrics = model.compute_loss(batch, generator=fixed_noise)
             if training:
-                optimizer.zero_grad(set_to_none=True)
-                metrics["loss"].backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip, error_if_nonfinite=True)
-                optimizer.step()
-                if ema is not None:
-                    ema.update_parameters(model)
+                if i % grad_accum == 0:
+                    optimizer.zero_grad(set_to_none=True)
+                    examples = 0
+                size = len(batch["state"])
+                examples += size
+                loss = metrics["loss"] if grad_accum == 1 else metrics["loss"] * size
+                loss.backward()
+                if (i+1) % grad_accum == 0 or i+1 == len(loader):
+                    if grad_accum > 1:
+                        for param in model.parameters():
+                            if param.grad is not None:
+                                param.grad.div_(examples)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip, error_if_nonfinite=True)
+                    if before_update is not None:
+                        before_update()
+                    optimizer.step()
+                    if ema is not None:
+                        ema.update_parameters(model)
             for name, weight in model.metric_weights(batch).items():
                 sums[name] = sums.get(name, 0) + metrics[name].detach().double() * weight
                 counts[name] = counts.get(name, 0) + weight
@@ -79,11 +93,14 @@ def train(args, device, on_checkpoint=None):
     if out.exists() and not args.resume:
         raise FileExistsError(f"Experiment already exists at {out}; use --resume or a new name")
     cameras, joints = sensors(args.task)
-    config_class, policy_class = policy_classes(args.policy)
     options = dict(args.recipe["model"])
+    config_class, policy_class = policy_classes(args.policy)
     options["image_hw"] = tuple(options["image_hw"])
     cfg = config_class(state_dim=len(joints), cameras=cameras, **options)
     schedule = args.recipe["training"]
+    accum = schedule.get("grad_accum", 1)
+    if type(accum) is not int or accum < 1:
+        raise ValueError("grad_accum must be a positive integer")
     horizon = args.recipe["execution_horizon"]
     if type(horizon) is not int or not 1 <= horizon <= cfg.chunk_size:
         raise ValueError("execution_horizon must be within the predicted chunk")
@@ -155,12 +172,26 @@ def train(args, device, on_checkpoint=None):
         if decay is not None and not 0 < decay < 1:
             raise ValueError("ema_decay must be between 0 and 1")
         ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(decay)) if decay is not None else None
-        optimizer = torch.optim.AdamW(model.optimizer_groups(schedule), weight_decay=schedule["weight_decay"])
+        optimizer = torch.optim.AdamW(model.optimizer_groups(schedule), weight_decay=schedule["weight_decay"],
+                                      betas=tuple(schedule.get("betas", (.9,.999))))
+        base_lrs = [group["lr"] for group in optimizer.param_groups]
+        updates_per_epoch = math.ceil(math.ceil(len(train_set) / args.batch_size) / accum)
+        total_updates = args.epochs * updates_per_epoch
+        update_index = 0
+        def before_update():
+            from .schedule import learning_rate_factor
+            nonlocal update_index
+            update_index += 1
+            factor = learning_rate_factor(update_index, total_updates, schedule.get("warmup_steps",0),
+                                          schedule.get("lr_schedule"))
+            for group, lr in zip(optimizer.param_groups,base_lrs):
+                group["lr"] = lr * factor
         if args.resume and recipe_path.exists():
             before = read_json(recipe_path)
             if before.get("checkpoints", plan) != plan:
                 raise ValueError("Resume requires the same checkpoint settings")
-            for key in ("lr", "backbone_lr", "weight_decay", "grad_clip", "ema_decay"):
+            for key in ("lr", "backbone_lr", "weight_decay", "grad_clip", "ema_decay",
+                        "betas", "grad_accum", "warmup_steps", "lr_schedule"):
                 if before["training"].get(key) != schedule.get(key):
                     raise ValueError(f"Resume requires the original {key}")
         atomic_json(recipe_path, recipe)
@@ -176,6 +207,7 @@ def train(args, device, on_checkpoint=None):
         if saved is not None:
             model.load_state_dict(saved["model"])
             optimizer.load_state_dict(saved["optimizer"])
+            update_index = saved.get("optimizer_step", saved["epoch"] * updates_per_epoch)
             torch.set_rng_state(saved["rng"])
             if device.type == "cuda" and saved.get("cuda_rng") is not None:
                 torch.cuda.set_rng_state(saved["cuda_rng"], device)
@@ -223,7 +255,8 @@ def train(args, device, on_checkpoint=None):
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             begin = timestamp(device)
-            training = run_epoch(model, train_loader, device, optimizer, grad_clip=schedule["grad_clip"], ema=ema)
+            training = run_epoch(model, train_loader, device, optimizer, grad_clip=schedule["grad_clip"], ema=ema,
+                                 grad_accum=accum, before_update=before_update)
             trained = timestamp(device)
             validation_model = ema.module if ema is not None else model
             validation = run_epoch(validation_model, val_loader, device)
@@ -239,13 +272,14 @@ def train(args, device, on_checkpoint=None):
             if ema is not None:
                 weights.update(ema_model=ema.module.state_dict(), ema_updates=int(ema.n_averaged))
             peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
-            epoch_record = dict(epoch=epoch, training=training, validation=validation, train_seconds=train_seconds,
+            epoch_record = dict(epoch=epoch, optimizer_step=update_index, learning_rates=[g["lr"] for g in optimizer.param_groups],
+                                training=training, validation=validation, train_seconds=train_seconds,
                                 validation_seconds=validation_seconds, train_samples_per_second=len(train_set)/train_seconds,
                                 peak_cuda_allocated_bytes=peak, hardware=hardware)
             atomic_json(out / f"epoch_{epoch:03d}.json", epoch_record)
             weights["best_loss"] = best
             if "last" in keep:
-                save_checkpoint(last, dict(**weights, validation_data=split["validation"], optimizer=optimizer.state_dict(),
+                save_checkpoint(last, dict(**weights, validation_data=split["validation"], optimizer=optimizer.state_dict(), optimizer_step=update_index,
                                            best_score=best, best_epoch=best_epoch, rng=torch.get_rng_state(), timing=timing,
                                            cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None))
             if "best_loss" in keep and epoch == best_epoch:

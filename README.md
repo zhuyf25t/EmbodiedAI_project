@@ -2,7 +2,7 @@
 
 右臂抬红块（Lift）、右臂把红块叠到绿块上（Stack）、双臂分拣（Sort）。三个任务共用一张桌子、两台 SO-101 和一套 10 Hz 控制接口。VISTA 根据相机画面和手臂状态操作，采集器保存每拍的观测与关节目标，并把成功示范导出为 HDF5。ACT、Diffusion Policy 和 Flow Matching 都从这些示范学习，每个任务独立训练一份策略。
 
-已有 VISTA 批次可直接从 `data/<批次名>/` 读取。`demos/` 负责准备训练样本，`policies/` 定义策略，`training/` 负责训练，`evaluation/` 在 MuJoCo 中做闭环评估。可用的策略名为 `act`、`diffusion` 和 `flow_matching`。
+已有 VISTA 批次可直接从 `data/<批次名>/` 读取。`demos/` 负责准备训练样本，`policies/` 定义策略，`training/` 负责训练，`evaluation/` 在 MuJoCo 中做闭环评估。可用的策略名为 `act`、`diffusion_cnn` 和 `flow_matching_cnn`。
 
 ## 用 Stack 跑通采集、训练和闭环评估
 
@@ -164,37 +164,31 @@ python -c "import torch; assert torch.cuda.is_available(); print(torch.cuda.get_
 export MUJOCO_GL=egl
 ```
 
-三种策略统一使用一拍观测、完整画面、32 拍动作块和 8 拍执行间隔。视觉骨干使用 ImageNet ResNet-18。每组训练 50 轮，batch size 8，三种算法均以衰减率 0.995 更新 EMA。
+本轮只比较 Lift。三个策略使用同一份数据划分，观测 1 拍、预测 32 拍绝对关节目标，在 10 Hz 下执行前 8 拍再规划。以下配方使用不同训练预算，比较成功率时同时报告训练时间。
+
+| 配置 | ACT | diffusion_cnn / flow_matching_cnn |
+| --- | --- | --- |
+| 视觉 | 跨相机共享 ImageNet ResNet-18，240×320 全图 | 每相机独立 ImageNet ResNet-18，FrozenBN，32 个空间关键点接 Linear(64,64)。先缩放到 240×320，训练随机裁 216×288，验证和部署中心裁 |
+| 轨迹 | z-score，补零，掩码排除无效动作 | 训练集 min-max；近常数维仅平移。重复最后一个真实动作补满 32 拍，全部位置参与损失 |
+| 动作网络 | CVAE Transformer，L1 + 10 × KL | 两者使用相同架构、分别训练权重。带 FiLM 的时序 U-Net，256/512/1024 通道，卷积核 5，GroupNorm 8 组，时间嵌入 128 维 |
+| 优化 | 50 轮，batch 8，AdamW 恒定学习率，在线权重 | 200 轮，有效 batch 64，AdamW (0.95,0.999)，权重衰减 1e-6，500 次优化更新 warmup 后余弦衰减，EMA 0.995 |
+| 选模 | 每 5 轮验证 | 每 10 轮验证 |
+
+两种 CNN 策略都以 RGB 和实测关节为条件，只生成动作，网络不读取动作末尾的掩码。时序 U-Net 沿用[论文作者实现](https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/model/diffusion/conditional_unet1d.py)的全局条件分支。DP 从 100 个余弦噪声等级中抽样训练，预测噪声。推理用 10 步 DDIM（99、89、…、9），每一步裁剪干净动作估计。FM 预测从噪声到示范的速度，训练时间偏向噪声端，推理用 10 步欧拉积分，最后裁剪。两者都在裁剪后反归一化为物理单位。
+
+CNN 自动复用按 manifest 指纹、示范哈希和尺寸区分的 uint8 帧缓存。默认目录是输入批次旁的 `.frame_cache`；`EMBODIED_FRAME_CACHE` 可指定其他磁盘。显存受限时，在实验配置中降低 microbatch 并提高 `training.grad_accum`，令两者乘积等于 64。
 
 ```bash
 set -e
-for task in lift stack sort; do
-  for policy in act diffusion flow_matching; do
-    args=()
-    if [ "$policy" != act ]; then args+=(--split-from "output/act/n1_compare/$task/training_data.json"); fi
-    python -m experiments.sim_compare --policy "$policy" --task "$task" --data data/run01 --out n1_compare "${args[@]}"
-    python -m experiments.report --policy "$policy" --task "$task" --out n1_compare
-  done
+for policy in act diffusion_cnn flow_matching_cnn; do
+  args=()
+  if [ "$policy" != act ]; then args+=(--split-from output/act/cnn_compare/lift/training_data.json); fi
+  python -m experiments.sim_compare --policy "$policy" --task lift --data data/run01 --out cnn_compare "${args[@]}"
+  python -m experiments.report --policy "$policy" --task lift --out cnn_compare
 done
 ```
 
-- `last.pt` 保存在线模型、EMA、优化器和随机状态，用于续训。仿真实验使用原命令加 `--resume`，省略 `--split-from`。
-- `best_loss.pt` 保存离线验证损失最低的 EMA 权重。ACT 使用 L1 + 10 × KL，DP 使用噪声预测 MSE，FM 使用速度预测 MSE。
-- 每五轮保存 `ckpt_epoch_XXX.pt`，仿真实验同步在 seed 500–599 上验证 100 局。结果逐轮写入 `sim_val/`，按成功率、成功局平均拍数、轮次顺序选出闭环验证最佳权重。`python -m training.train` 仅训练并保存权重。
-- `output/eval/n1_compare/reports/<task>/` 保存每组的图、逐轮 CSV 和训练耗时。同一任务三组完成后生成汇总表。
-
-最终在 seed 1000–1499 上比较最低损失、最后一轮和闭环验证最佳三种选法，同一轮的相同推理权重只测一次。每局上限 1000 拍，全部保存逐局记录，前 50 局录制 MP4。
-
-```bash
-set -e
-for task in lift stack sort; do
-  for policy in act diffusion flow_matching; do
-    python -m experiments.final_test --policy "$policy" --task "$task" --out n1_compare
-  done
-done
-```
-
-`output/downloads/n1_compare/` 下每组有一个 `<policy>-<task>.zip`，包含每个入选轮次的逐局记录和视频、成功率曲线、训练记录及绘图源数据。全部候选权重保存在原训练目录。
+每个周期 checkpoint 用 seed 500–599 闭环验证。成功数相同时，先比成功局平均拍数，再取较早轮次。最低离线损失、最后一轮、最佳闭环三种候选在 seed 1000–1499 上独立测试，入口为 `experiments.final_test`。逐轮成功数在每个运行的 `sim_val/val_rollout.csv`，合并曲线和耗时表在 `output/eval/cnn_compare/reports/lift/`。已移除的旧生成策略权重不能在当前版本加载。
 
 ## 在 GPU 上训练 ACT
 
@@ -277,18 +271,18 @@ demos/                  HDF5 校验、整局划分、全图缩放、归一化、
 policies/
   base.py               策略的训练损失与动作块预测接口
   registry.py           按策略名查找模型与配置类
-  encoder.py            三种策略共用的多相机与本体感知观测编码
-  generative.py         DP 与 FM 共用的条件 Transformer 和掩码损失
-  act/                  ACT 模型及 Transformer 层
-  diffusion/            policy.py 定义策略，scheduler.py 管理 DDPM 加噪与 DDIM 采样时间步
-  flow_matching/        policy.py 实现直线路径速度回归与欧拉采样
+  cnn_policy.py         DP 和 FM 的共享策略逻辑，包括动作块配置、损失和预测入口
+  backbones/            ResNet-18 构造函数、CNN 观测编码器和时序 U-Net
+  act/                  ACT 模型、视觉 token 与 Transformer 层
+  diffusion_cnn/        噪声预测和 DDIM 采样
+  flow_matching_cnn/    直线路径速度回归与欧拉采样
 training/
   train.py              训练命令入口
   trainer.py            训练循环、验证与断点续训
   checkpoint.py         权重保存、加载与部署协议校验
   runtime.py            硬件环境与 CUDA 同步计时
 
-configs/                act.yaml、diffusion.yaml、flow_matching.yaml
+configs/                act.yaml、diffusion_cnn.yaml、flow_matching_cnn.yaml
 evaluation/
   rollout.py            闭环评估命令入口
   sweep.py              周期权重验证与逐轮结果表

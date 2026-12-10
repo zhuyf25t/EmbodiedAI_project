@@ -17,7 +17,7 @@ from training.trainer import train
 
 class TrainingResumeTest(unittest.TestCase):
     def test_resume_recovers_ema_timing_and_pending_callback(self):
-        for policy in ("diffusion", "flow_matching"):
+        for policy in ("diffusion_cnn", "flow_matching_cnn"):
             with self.subTest(policy=policy), tempfile.TemporaryDirectory() as scratch, chdir(scratch):
                 batch = Path("data/example")
                 manifest = dict(format="vista-batch-v1", name="example", scene_version=SCENE_VERSION, tasks={})
@@ -25,8 +25,8 @@ class TrainingResumeTest(unittest.TestCase):
                     add_episode(batch, "lift", seed, manifest)
                 cmd = ["--out", "example", "--task", "lift", "--policy", policy, "--device", "cpu"]
                 recipe = parse_args(cmd).recipe
-                recipe["model"].update(image_hw=[32, 32], hidden_dim=16, dim_feedforward=32, nheads=4,
-                                       decoder_layers=1, chunk_size=8)
+                recipe["model"].update(image_hw=[32,32], crop_hw=[28,28], chunk_size=8,
+                                       down_dims=[8,16,32], n_groups=4, time_embed_dim=16, keypoints=4)
                 recipe["checkpoints"] = dict(keep=["last", "best_loss", "every"], every=2)
                 recipe["training"].update(workers=0, epochs=3, batch_size=2)
                 atomic_json("small.json", recipe)
@@ -39,7 +39,8 @@ class TrainingResumeTest(unittest.TestCase):
                         raise RuntimeError("interrupted validation")
                 def backbone(pretrained):
                     return nn.Sequential(nn.Conv2d(3, 512, 1), nn.AdaptiveAvgPool2d(1))
-                with patch("policies.generative.camera_backbone", side_effect=backbone):
+                module = "policies.backbones.obs_encoder"
+                with patch(module + ".camera_backbone", side_effect=backbone):
                     with self.assertRaisesRegex(RuntimeError, "interrupted validation"):
                         train(parse_args(cmd + ["--config", "small.json", "--no-pretrained"]), torch.device("cpu"), callback)
                     self.assertTrue((path / "best_loss.pt").exists())
