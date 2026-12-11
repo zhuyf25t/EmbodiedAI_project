@@ -129,7 +129,7 @@ def train(args, device, on_checkpoint=None):
             or ("every" in keep and (type(interval) is not int or interval < 1))):
         raise ValueError("Invalid checkpoint configuration")
     if getattr(policy_class, "samples_action_noise", False) and not schedule.get("ema_decay"):
-        raise ValueError("DP and FM require EMA weights for validation and deployment")
+        raise ValueError("Diffusion policies require EMA weights for validation and deployment")
     if not args.resume:
         out.mkdir(parents=True, exist_ok=False)
     with FileLock(out / ".training.lock", timeout=0):
@@ -191,7 +191,7 @@ def train(args, device, on_checkpoint=None):
             if before.get("checkpoints", plan) != plan:
                 raise ValueError("Resume requires the same checkpoint settings")
             for key in ("lr", "backbone_lr", "weight_decay", "grad_clip", "ema_decay",
-                        "betas", "grad_accum", "warmup_steps", "lr_schedule"):
+                        "betas", "grad_accum", "warmup_steps", "lr_schedule", "encoder_weight_decay"):
                 if before["training"].get(key) != schedule.get(key):
                     raise ValueError(f"Resume requires the original {key}")
         atomic_json(recipe_path, recipe)

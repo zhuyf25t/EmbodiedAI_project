@@ -6,8 +6,8 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import PercentFormatter
 from training.files import atomic_json, read_json
 
-POLICIES = ("act", "diffusion_cnn", "flow_matching_cnn")
-COLORS = {"act": "#2d61a5", "diffusion_cnn": "#c26314", "flow_matching_cnn": "#14795f"}
+POLICIES = ("act", "diffusion_cnn", "diffusion_transformer")
+COLORS = {"act": "#2d61a5", "diffusion_cnn": "#c26314", "diffusion_transformer": "#14795f"}
 
 
 def write_csv(path, rows):
@@ -19,7 +19,7 @@ def write_csv(path, rows):
     temp.replace(path)
 
 
-def report(out, task, policy):
+def _policy_report(out, task, policy):
     run = Path("output") / policy / out / task
     base = Path("output/eval") / out / "reports" / task
     base.mkdir(parents=True, exist_ok=True)
@@ -63,26 +63,49 @@ def report(out, task, policy):
                train_seconds=runtime["timing"]["train_seconds"], offline_val_seconds=runtime["timing"]["validation_seconds"],
                sim_val_seconds=sum(r["rollout_wall_seconds"] for r in val), wall_seconds=runtime["timing"]["wall_seconds"])
     atomic_json(base/f"{policy}.json",row)
-    if all((base/f"{p}.json").is_file() for p in POLICIES):
-        rows=[read_json(base/f"{p}.json") for p in POLICIES]
-        splits=[read_json(Path("output")/p/out/task/"training_data.json") for p in POLICIES]
-        if any(s[k]!=splits[0][k] for s in splits for k in ("train","validation")) or splits[1]["stats"] != splits[2]["stats"]:
-            raise ValueError("Task policies used different training data")
-        write_csv(base/"summary.csv",rows)
-        for key,label in (("success_rate","Validation success"),("val_loss","Validation loss (algorithm-specific)")):
-            fig=Figure(figsize=(7,4),layout="constrained")
-            ax=fig.subplots()
-            for p in POLICIES:
-                with (base/f"{p}.csv").open() as stream:
-                    points=[r for r in csv.DictReader(stream) if r[key]]
-                ax.plot([int(r["epoch"]) for r in points],[float(r[key]) for r in points],label=p,color=COLORS[p])
-            if key=="success_rate":
-                ax.set_ylim(0,1.02)
-                ax.yaxis.set_major_formatter(PercentFormatter(1))
-            ax.set(title=task.title(),xlabel="Epoch",ylabel=label)
-            ax.legend()
-            fig.savefig(base/f"{key}.png",dpi=150)
     return row
+
+
+def report(out, task, policy):
+    """Summarize finished runs even if other policies are absent or still training."""
+    base = Path("output/eval") / out / "reports" / task
+    runs = {}
+    stats = {}
+    reference = None
+    for name in POLICIES:
+        folder = Path("output") / name / out / task
+        if name != policy:
+            if not all((folder / f).is_file() for f in ("recipe.json", "runtime.json", "sim_val/selection.json")):
+                continue
+            if read_json(folder / "runtime.json")["epoch"] != read_json(folder / "recipe.json")["training"]["epochs"]:
+                continue
+        split = read_json(folder / "training_data.json")
+        membership = (split["train"], split["validation"])
+        if reference is not None and membership != reference:
+            raise ValueError("Task policies used different training data")
+        reference = membership
+        mode = read_json(folder / "recipe.json")["model"].get("normalization", "zscore")
+        if mode in stats and stats[mode] != split["stats"]:
+            raise ValueError(f"Task policies used different {mode} normalization statistics")
+        stats[mode] = split["stats"]
+        runs[name] = _policy_report(out, task, name)
+
+    write_csv(base / "summary.csv", list(runs.values()))
+    for key, label in (("success_rate", "Validation success"), ("val_loss", "Validation loss (algorithm-specific)")):
+        fig = Figure(figsize=(7, 4), layout="constrained")
+        ax = fig.subplots()
+        for name in runs:
+            with (base / f"{name}.csv").open(encoding="utf8") as stream:
+                points = [r for r in csv.DictReader(stream) if r[key]]
+            ax.plot([int(r["epoch"]) for r in points], [float(r[key]) for r in points],
+                    label=name, color=COLORS[name])
+        if key == "success_rate":
+            ax.set_ylim(0, 1.02)
+            ax.yaxis.set_major_formatter(PercentFormatter(1))
+        ax.set(title=task.title(), xlabel="Epoch", ylabel=label)
+        ax.legend()
+        fig.savefig(base / f"{key}.png", dpi=150)
+    return runs[policy]
 
 
 if __name__=="__main__":
