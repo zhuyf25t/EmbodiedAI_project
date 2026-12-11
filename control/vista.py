@@ -23,8 +23,12 @@ ACTIONS = {
 }
 
 
-def action_schemas(dual):
+def action_schemas(dual, *, mechanical_settle_ticks=None):
     actions = deepcopy(ACTIONS)
+    if mechanical_settle_ticks is not None:
+        actions["observe"]["description"] = (
+            f"保持上一关节指令，直到连续 {mechanical_settle_ticks} 拍到位且关节和夹爪稳定。"
+            "图像仍会返回，请自行检查零件是否滑动。")
     actions["move_by"]["parameters"]["properties"]["grasp_yaw_deg"] = {
         "type": "number", "minimum": -45, "maximum": 45,
         "description": "夹爪朝向绝对角，0 沿本机 +Y 闭合，正角绕 +Z。省略保持原朝向。"}
@@ -43,6 +47,7 @@ class ArmExecutor:
         self.target = env.arm.commanded_positions()
         self.info = {}
         self.pending_hold = None
+        self.mechanical_settle_ticks = getattr(env.task, "mechanical_settle_ticks", None)
         self.yaw = {side: 0.0 for side in env.arms}
 
     def home(self):
@@ -88,7 +93,7 @@ class ArmExecutor:
                    for arm, s, g in zip(self.env.arms, state, desired))
 
     def execute(self, name, args):
-        """Hold the final command until two consecutive post-arrival frames agree."""
+        """Hold the final command until the task's settling criteria are met."""
         if self.pending_hold is not None:
             pending_name, xyz, side = self.pending_hold
             if name != "observe" and not (pending_name == name and name in ("close_gripper", "open_gripper")
@@ -129,27 +134,36 @@ class ArmExecutor:
         self.pending_hold = (name, xyz, side)
         return self._settle(name, goal, xyz, side)
 
+    def _still(self, previous):
+        delta = np.abs(np.subtract(self.obs.state.values, previous.state.values)).reshape(-1, 6)
+        quiet = delta[:, :5].max() < .003 and delta[:, 5].max() < .005
+        return quiet and (self.mechanical_settle_ticks is not None or
+                          all(compare_images(previous.images[c], self.obs.images[c]) for c in self.obs.images))
+
     def _settle(self, name, goal, xyz, side):
         previous_ready = previous_contact = False
+        settled_ticks = blocked_ticks = 0
         for _ in range(20):
             previous = self.advance(goal)
             ready = self._reached(goal, xyz, side)
             contact = self._pinched(side)
-            if previous_ready and ready:
-                change = np.abs(np.subtract(self.obs.state.values, previous.state.values))
-                change = change.reshape(-1, 6)
-                quiet = change[:, :5].max() < .003 and change[:, 5].max() < .005
-                if quiet and all(compare_images(previous.images[c], self.obs.images[c]) for c in self.obs.images):
-                    self.pending_hold = None
-                    if name == "close_gripper" and not (previous_contact and contact):
-                        return "GRASP_NOT_CONFIRMED"
-                    return None
+            if self.mechanical_settle_ticks is None:
+                settled = previous_ready and ready and self._still(previous)
+            else:
+                still = self._still(previous)
+                settled_ticks = settled_ticks + 1 if ready and still else 0
+                blocked_ticks = blocked_ticks + 1 if not ready and still else 0
+                settled = settled_ticks >= self.mechanical_settle_ticks
+            if settled:
+                self.pending_hold = None
+                if name == "close_gripper" and not (previous_contact and contact):
+                    return "GRASP_NOT_CONFIRMED"
+                return None
             if self.env.done:
                 return "EPISODE_LIMIT"
             previous_ready, previous_contact = ready, contact
-        delta = np.abs(np.subtract(self.obs.state.values, previous.state.values)).reshape(-1,6)
-        blocked_still = (delta[:,:5].max() < .003 and delta[:,5].max() < .005 and
-                              all(compare_images(previous.images[c], self.obs.images[c]) for c in self.obs.images))
+        blocked_still = (self._still(previous) if self.mechanical_settle_ticks is None
+                         else blocked_ticks >= self.mechanical_settle_ticks)
         if name == "move_by" and blocked_still and not ready:
             # A stationary physical stop is a failed move. Start the next plan at
             # measured joints, keeping the gripper's commanded force on any payload.

@@ -1,0 +1,60 @@
+<mujoco model="SO-101 KeyLock">
+  <include file="table.xml"/>
+  <compiler angle="degree"/>
+  <!-- Reduce numerical slip while the right jaws carry both pieces. -->
+  <option impratio="60"/>
+  <default>
+    <default class="socket_part">
+      <geom type="box" rgba=".075 .38 .79 1" friction=".5 .002 .0001" solref=".004 1"/>
+    </default>
+    <default class="plug_part">
+      <geom type="cylinder" rgba="1 .37 .045 1" friction=".5 .002 .0001" solref=".004 1"/>
+    </default>
+  </default>
+  <worldbody>
+    <!-- Both free-body frames are at bottom centre. Local +X is the slot axis. -->
+    <body name="socket" pos=".36 .21 0" childclass="socket_part">
+      <freejoint name="socket_free"/>
+      <geom name="floor" type="cylinder" pos="0 0 .002" size=".033 .002" mass=".013" rgba=".025 .10 .23 1"/>
+      <geom name="bridge" pos="-.058 0 .005" size=".027 .007 .004" mass=".001"/>
+      <geom name="ear" pos="-.100 0 .015" size=".015 .014 .015" mass=".0025" friction="1 .005 .0001"/>
+      <!-- The outer wall, two entry slots and two T tracks are real collision
+           surfaces. No joint, weld or magnetic force connects the two parts. -->
+      <replicate count="36" euler="0 0 10">
+        <geom pos=".0275 0 .0155" size=".0055 .00291 .0115" mass=".00032"/>
+      </replicate>
+      <replicate count="2" euler="0 0 180">
+        <!-- Roof from 25 to 155 degrees, underside at 16.5 mm. -->
+        <frame euler="0 0 25">
+          <replicate count="27" euler="0 0 5">
+            <geom pos=".01775 0 .02175" size=".00425 .00098 .00525" mass=".00016"/>
+          </replicate>
+        </frame>
+        <!-- End stops and low lips form pockets around +/-40 degrees. -->
+        <frame euler="0 0 60">
+          <replicate count="13" euler="0 0 5">
+            <geom pos=".01775 0 .01025" size=".00425 .00098 .00625" mass=".00018"/>
+          </replicate>
+        </frame>
+        <frame euler="0 0 -25">
+          <replicate count="2" euler="0 0 50">
+            <geom pos=".01775 0 .0155" size=".00425 .00098 .001" mass=".00003"/>
+          </replicate>
+        </frame>
+        <site type="box" pos=".0275 0 .0271" size=".004 .0012 .0001" rgba="1 1 1 1"/>
+      </replicate>
+    </body>
+    <body name="plug" pos=".48 .23 0" childclass="plug_part">
+      <freejoint name="plug_free"/>
+      <geom name="shaft" pos="0 0 .016" size=".010 .014" mass=".009"/>
+      <geom name="foot" type="box" pos="0 0 .001" size=".007 .007 .001" mass=".001"
+            priority="1" condim="6" friction=".55 .002 .0005" solref=".008 1" solimp=".97 .99 .001"/>
+      <geom name="pin_a" fromto=".009 0 .0065 .019 0 .0065" size=".003" mass=".001"/>
+      <geom name="pin_b" fromto="-.009 0 .0065 -.019 0 .0065" size=".003" mass=".001"/>
+      <!-- A shoulder above the rim limits tipping under the off-centre ear load. -->
+      <geom name="collar" pos="0 0 .0268" size=".026 .0032" mass=".002"/>
+      <geom name="handle" type="box" pos="0 0 .043" size=".015 .013 .013" mass=".005" friction="1 .005 .0001"/>
+      <site type="box" pos="0 0 .0561" size=".012 .0015 .0001" rgba=".13 .07 .04 1"/>
+    </body>
+  </worldbody>
+</mujoco>

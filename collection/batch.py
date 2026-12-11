@@ -7,6 +7,8 @@ from brains.vista.file_lock import FileLock
 from collection.recorder import save_json
 from contracts import CAMERAS, DUAL_CAMERAS, SCENE_VERSION
 
+DUAL_TASKS = {"sort", "keylock"}
+
 
 def batch_name(value):
     if (not re.fullmatch(r"[\w-][\w.-]*", value) or value.endswith(".")
@@ -50,7 +52,7 @@ def write_manifest(data, manifest):
 def new_manifest(name, tasks, seeds, max_play, provider):
     return dict(format="vista-batch-v1", name=name, scene_version=SCENE_VERSION,
                 source="vista", max_play_rounds=max_play, provider=provider, seeds=list(seeds),
-                tasks={task: dict(cameras=list(DUAL_CAMERAS if task == "sort" else CAMERAS),
+                tasks={task: dict(cameras=list(DUAL_CAMERAS if task in DUAL_TASKS else CAMERAS),
                                   episodes={str(n): [] for n in seeds}) for task in tasks})
 
 

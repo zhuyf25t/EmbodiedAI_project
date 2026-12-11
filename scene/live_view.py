@@ -108,7 +108,9 @@ class RunWindow:
                     self.actions.append((event["start"], end, self.batch, describe(self.active_actions.pop(0))))
                 self.start = end
                 if event["error"] or event["stable_frames"]:
-                    self.boundaries[end] = event["error"] or "连续两帧稳定"
+                    count = len(event["stable_frames"])
+                    self.boundaries[end] = event["error"] or (
+                        "连续两帧稳定" if count == 2 else f"连续 {count} 拍机械状态稳定")
                 if event["error"]:
                     self.active_actions.clear()
 

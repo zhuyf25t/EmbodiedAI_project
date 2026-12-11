@@ -15,17 +15,19 @@ from brains.vista.file_lock import FileLock
 from brains.vista.model import ChatModel
 from brains.vista.settings import VistaSettings
 from brains.vista.state import action_result, batch_status
-from collection.batch import (attempt_path, batch_name, extend, file_hash, jobs, logs_for,
+from collection.batch import (DUAL_TASKS, attempt_path, batch_name, extend, file_hash, jobs, logs_for,
                               new_manifest, provider_for_seed, read_manifest, save_attempt, write_manifest)
 from collection.recorder import EpisodeRecorder, export_demo, save_json
 from contracts import DUAL_JOINT_NAMES, JOINT_NAMES, ObservationWindow, SCENE_VERSION
 from control.vista import action_schemas, ArmExecutor
 from scene.env import TabletopEnv
 from scene.front_ruler import front_ruler, sample_marks
+from scene.keylock import KeyLock, KeyLockEnv
 from scene.tasks import TASKS
 from scene.live_view import launch_viewer
 
 MAX_PLAY_ROUNDS = 20
+COLLECTION_TASKS = {**TASKS, "keylock": KeyLock}
 
 
 def execute_batch(brain, executor, actions, call):
@@ -49,11 +51,15 @@ def execute_batch(brain, executor, actions, call):
             start = executor.obs.frame_no
             code = executor.execute(action["action"], action["args"])
             end = executor.obs.frame_no
+            settled = code in (None, "GRASP_NOT_CONFIRMED")
+            # A terminal physics tick can precede the controller's image-stability check.
+            if code == "EPISODE_LIMIT" and executor.env.done and executor.info["success"]:
+                code = None
             result.update(frame_range=[start, end], status="failed" if code else "completed",
                           action_applied=end > start, error={"code": code} if code else None)
-            settled = code in (None, "GRASP_NOT_CONFIRMED")
+            count = executor.mechanical_settle_ticks or 2
             brain.storage.event("control_boundary", action=action["action"], start=start, end=end,
-                                stable_frames=[end - 1, end] if settled else [], error=code)
+                                stable_frames=list(range(end - count + 1, end + 1)) if settled else [], error=code)
             if code is None and executor.info["success"]:
                 end_reason = "success"
             elif executor.env.done:
@@ -74,17 +80,20 @@ def collect_episode(env, brain, data, entry, persist, display, max_play_rounds):
     ep = f"ep_{seed:04d}"
     task = type(env.task).__name__.lower()
     raw = attempt_path(data, task, seed, entry["attempt"]) / "raw"
-    obs, initial = env.reset(seed=seed, finish_on_success=False, limit_ticks=False)
+    # KeyLock already requires a verified lift and five stable, released ticks.
+    obs, initial = env.reset(seed=seed, finish_on_success=(task == "keylock"), limit_ticks=False)
     entry.update(status="running", started=True, success=False, ticks=0, play_rounds=0)
     persist()
-    schemas = action_schemas(env.dual)
+    mechanical_ticks = getattr(env.task, "mechanical_settle_ticks", None)
+    schemas = action_schemas(env.dual, mechanical_settle_ticks=mechanical_ticks)
     brain.storage.joint_names, brain.storage.cameras = env.joint_names, env.camera_names
     prompt = obs.prompt
     def ruler_reader(photo, side, x_mm, y_mm, step_mm, plane_mm):
         return sample_marks(photo, env.data.camera("front"), env.data.xpos[env.arms[side].base], x_mm, y_mm, step_mm, plane_mm,
-                            include_crop=(task == 'stack'))
+                            include_crop=(task in ("stack", "keylock")))
 
-    brain.begin_episode(raw, prompt, schemas, episode_name=ep, attempt=entry["attempt"], ruler_reader=ruler_reader, mark_spans=(task == 'stack'))
+    brain.begin_episode(raw, prompt, schemas, episode_name=ep, attempt=entry["attempt"],
+                        ruler_reader=ruler_reader, mark_spans=(task == "stack"), mechanical_settle_ticks=mechanical_ticks)
     brain.storage.ensure_frame(obs)
     save_json(raw / "reset.json", dict(seed=seed, frame=obs.frame_id, judge=initial))
     recorder = EpisodeRecorder(raw, brain.storage, env.joint_names, env.camera_names)
@@ -186,9 +195,9 @@ def publish(data, task, entry):
     path = data / task / f"ep_{seed:04d}.h5"
     if path.exists() and entry.get("sha256") and file_hash(path) != entry["sha256"]:
         raise ValueError(f"Existing HDF5 checksum differs: {path}")
-    names = DUAL_JOINT_NAMES if task == "sort" else JOINT_NAMES
+    names = DUAL_JOINT_NAMES if task in DUAL_TASKS else JOINT_NAMES
     cameras = read_manifest(data)["tasks"][task]["cameras"]
-    export_demo(raw, path, task, TASKS[task].prompt, entry, names, cameras)
+    export_demo(raw, path, task, COLLECTION_TASKS[task].prompt, entry, names, cameras)
     entry.update(hdf5=path.relative_to(data).as_posix(), sha256=file_hash(path))
     entry.pop("export_error", None)
 
@@ -263,7 +272,7 @@ def record_job(data, task, seed, operation, expected, model_factory=ChatModel, d
             if not same_provider(entry["provider"], provider_for_seed(manifest, seed)):
                 raise ValueError(f"Model configuration differs from the recording plan for seed {seed}")
             persist()
-            with TabletopEnv(TASKS[task]) as env:
+            with (KeyLockEnv() if task == "keylock" else TabletopEnv(TASKS[task])) as env:
                 brain = VistaBrain(run_dir=folder, system_prompt=(folder / "system_prompt.txt").read_text("utf8"),
                                    settings=VistaSettings.from_env(), model=model)
                 collect_episode(env, brain, data, entry, persist, display, manifest["max_play_rounds"])
@@ -374,7 +383,7 @@ def parse_args(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", type=batch_name, metavar="NAME", help="Create a named batch")
     mode.add_argument("--resume", type=batch_name, metavar="NAME", help="Continue an existing batch")
-    parser.add_argument("--task", choices=TASKS, nargs="+", help="Tasks for a new batch")
+    parser.add_argument("--task", choices=COLLECTION_TASKS, nargs="+", help="Tasks for a new batch")
     parser.add_argument("--seed", type=int, help="First seed (default 0)")
     parser.add_argument("--episodes", type=int, help="Seeds per task (default 1)")
     parser.add_argument("--max-play-rounds", type=int, help="Play limit for a new batch (default 20)")

@@ -1,4 +1,4 @@
-"""Physics-only positive and negative controls for all three tasks, with a live GUI and recordings."""
+"""Physics-only positive and negative controls for tabletop tasks, with a live GUI and recordings."""
 import argparse
 from pathlib import Path
 from tempfile import mkdtemp
@@ -120,7 +120,7 @@ def check(env, seed, positive, out, preview):
 
 def main(default_task=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", choices=("lift","stack","sort"), default=default_task, required=default_task is None)
+    parser.add_argument("--task", choices=("lift","stack","sort","keylock"), default=default_task, required=default_task is None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--gui", action="store_true")
     args = parser.parse_args()
@@ -130,6 +130,9 @@ def main(default_task=None):
     print(f"Evidence: {out}", flush=True)
     preview = Preview(args.task.title() + " physics self-check") if args.gui else None
     try:
+        if args.task == "keylock":
+            from scene.check_keylock import check_keylock
+            return check_keylock(args.seed, out, preview)
         with TabletopEnv({"lift": Lift, "stack": Stack, "sort": Sort}[args.task]) as env:
             good = check(env, args.seed, True, out, preview)
             bad = check(env, args.seed, False, out, preview)

@@ -1,6 +1,6 @@
 # SO-101 · MuJoCo · VISTA 示范采集与多策略训练
 
-右臂抬红块（Lift）、右臂把红块叠到绿块上（Stack）、双臂分拣（Sort）。三个任务共用一张桌子、两台 SO-101 和一套 10 Hz 控制接口。VISTA 根据相机画面和手臂状态操作，采集器保存每拍的观测与关节目标，并把成功示范导出为 HDF5。ACT 和 Diffusion Policy 都从这些示范学习，每个任务独立训练一份策略。
+VISTA 支持四个采集任务，分别是右臂抬红块（Lift）、右臂把红块叠到绿块上（Stack）、双臂分拣（Sort）和双臂卡口装配（KeyLock）。四个任务共用一张桌子、两台 SO-101 和一套 10 Hz 控制接口。VISTA 根据相机画面和手臂状态操作，采集器保存每拍的观测与关节目标，并把成功示范导出为 HDF5。前三项任务支持 ACT 和 Diffusion Policy 的独立训练与评估。
 
 已有 VISTA 批次可直接从 `data/<批次名>/` 读取。`demos/` 负责准备训练样本，`policies/` 定义策略，`training/` 负责训练，`evaluation/` 在 MuJoCo 中做闭环评估。可用的策略名为 `act`、`diffusion_cnn` 和 `diffusion_transformer`。
 
@@ -70,7 +70,7 @@ Stack 和 Sort 都要求上述条件以及低线速度、低角速度连续满�
 
 `env.reset(seed)` 返回随机初姿 `f0`，方块布局和手臂初姿使用独立的随机序列。活动臂从观察姿态附近采样五个关节和开度，排除会碰桌、碰方块或碰另一臂的回位路径。Lift、Stack 的左臂停放，Sort 左右臂依次回位。
 
-1. 采集器先存 `f0`，再通过控制接口插值回位。每拍先存同步 RGB 和实测关节状态，标签是该拍实际下发的关节目标。动作到位后继续发送最终目标，直到连续两拍的关节和各相机画面都稳定。对近焦边缘的亚像素闪动，只在整帧平均通道差 ≤0.15/255 且双向逐像素邻域检查通过时允许一像素容差。所有运动拍和保持拍都录入。
+1. 采集器先存 `f0`，再通过控制接口插值回位。每拍先存同步 RGB 和实测关节状态，标签是该拍实际下发的关节目标。Lift、Stack、Sort 到位后继续发送最终目标，直到连续两拍的关节和各相机画面都稳定。对近焦边缘的亚像素闪动，只在整帧平均通道差 ≤0.15/255 且双向逐像素邻域检查通过时允许一像素容差。所有运动拍和保持拍都录入。
 2. 若回位占 H 拍，样本 0 至 H−1 教回位。VISTA 在 `fH` 首次决策，样本 H 教第一拍操作。回位与后续操作同属一局，回位不占 play 次数。模型思考期间仿真时钟暂停。
 
 ## 用 VISTA 录制
@@ -92,7 +92,12 @@ python run_collect.py --resume run01 --fix --threads 2
 
 # 在单 worker 模式打开同步相机 GUI
 python run_collect.py --out preview --task lift --seed 0 --episodes 1 --gui
+
+# 双臂 KeyLock，先用一个 seed 检查采集
+python run_collect.py --out keylock_demo --task keylock --seed 0 --episodes 1
 ```
+
+KeyLock 采集沿用 VISTA 的双臂动作和三路 RGB。仅该任务按机械状态判定动作完成，连续 3 拍到位且每拍关节变化小于 0.003 rad、夹爪开度变化小于 0.005 即通过。保留闭爪接触确认，画面变化不阻塞后续动作，VISTA 仍须看图检查零件滑动。仿真裁判独立检查互锁、提起验锁、放回及松爪后的连续 5 拍稳定。满足判据即结束该局。成功轨迹写入 `data/keylock_demo/keylock/`，逐拍判据保存在 `output/vista/keylock_demo/keylock/` 下各次尝试的 `raw/ticks.jsonl` 中。此入口仅支持采集，训练和策略评估的任务列表保持不变。
 
 | 参数 | 约定 |
 | --- | --- |

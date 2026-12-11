@@ -5,12 +5,17 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
+import h5py
 from langchain_core.messages import AIMessage
 
 from brains.vista.file_lock import FileLock
 from collection.batch import attempt_path, file_hash, logs_for, read_manifest, save_attempt
+from contracts import DUAL_CAMERAS, DUAL_JOINT_NAMES
+from control.vista import ArmExecutor
 from run_collect import parse_args, run_batch, same_provider
+from scene.keylock import KeyLock
 
 
 class OfflineModel:
@@ -48,6 +53,51 @@ class CollectionBatchTest(unittest.TestCase):
 
     def collect(self, arguments, model=OfflineModel):
         return run_batch(parse_args(arguments.split()), root=self.root, model_factory=model)
+
+    def test_keylock_uses_dual_streams_and_does_not_export_a_hold(self):
+        self.collect("--out run01 --task keylock --max-play-rounds 1")
+        spec = read_manifest(self.data)["tasks"]["keylock"]
+        self.assertEqual(tuple(spec["cameras"]), DUAL_CAMERAS)
+        entry = spec["episodes"]["0"][0]
+        self.assertEqual(entry["reason"], "play_round_limit")
+        self.assertNotIn("hdf5", entry)
+        folder = logs_for(self.data) / "keylock"
+        self.assertEqual(file_hash(folder / "system_prompt.txt"), spec["prompt_sha256"])
+        raw = attempt_path(self.data, "keylock", 0, 1) / "raw"
+        calls = (json.loads(line) for line in (raw.parent / "calls.jsonl").read_text("utf8").splitlines())
+        boundary = next(row for row in calls if row["event"] == "control_boundary")
+        end = entry["ticks"]
+        self.assertEqual(boundary["stable_frames"], [end - 2, end - 1, end])
+        tick = json.loads((raw / "ticks.jsonl").read_text("utf8").splitlines()[-1])
+        self.assertEqual(len(tick["action"]), 12)
+        self.assertFalse(any(tick["judge_after"]["stages"].values()))
+        for camera in DUAL_CAMERAS:
+            self.assertTrue((raw / "frames" / camera / (tick["next_frame"] + ".png")).is_file())
+
+    def test_keylock_terminal_tick_is_success_before_action_settles(self):
+        # Simulate a terminal verdict during the offline model's first observe,
+        # leaving the controller, recorder, VISTA receipts and HDF5 writer intact.
+        execute = ArmExecutor.execute
+
+        def terminal_observe(executor, name, args):
+            self.assertEqual(name, "observe")
+            measure = executor.env.task.measure
+            with patch.object(executor.env.task, "measure",
+                              side_effect=lambda m, d: {**measure(m, d), "success": True}):
+                return execute(executor, name, args)
+
+        with patch.object(ArmExecutor, "execute", terminal_observe):
+            self.collect("--out run01 --task keylock --max-play-rounds 1")
+        entry = read_manifest(self.data)["tasks"]["keylock"]["episodes"]["0"][0]
+        self.assertEqual(entry["reason"], "success")
+        self.assertEqual(entry["ticks"], entry["home_end_frame"] + 1)
+        self.assertFalse(entry["visual_verdict"]["success"])
+        with h5py.File(self.data / entry["hdf5"], "r") as h:
+            self.assertEqual(h.attrs["prompt"], KeyLock.prompt)
+            self.assertEqual(tuple(json.loads(h.attrs["joint_names"])), DUAL_JOINT_NAMES)
+            self.assertEqual(set(h["observations/images"]), set(DUAL_CAMERAS))
+            for key in ("action", "observations/state"):
+                self.assertEqual(h[key].shape, (entry["ticks"], 12))
 
     def test_resume_can_change_reasoning_effort_and_keeps_other_provider_options(self):
         before = dict(model="m1", api="responses", request_options={"reasoning_effort": "xhigh", "temperature": 0.1})

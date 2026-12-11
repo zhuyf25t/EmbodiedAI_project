@@ -41,7 +41,8 @@ class VistaBrain(Brain):
         self._closed = False
         self.decision_round = 0
 
-    def begin_episode(self, ep_dir, task_text, tool_schemas, *, episode_name=None, attempt=None, ruler_reader=None, mark_spans=False):
+    def begin_episode(self, ep_dir, task_text, tool_schemas, *, episode_name=None, attempt=None,
+                      ruler_reader=None, mark_spans=False, mechanical_settle_ticks=None):
         if self._active or self._closed:
             raise RuntimeError("VISTA 必须结束上一 episode，且不能复用已关闭的 brain")
         if not isinstance(task_text, str) or not task_text.strip():
@@ -51,6 +52,7 @@ class VistaBrain(Brain):
         self._guide_revision = None
         self.state = {"messages": [], "model_calls": 0}
         self.task_text = task_text
+        self.mechanical_settle_ticks = mechanical_settle_ticks
         self._control_schemas = deepcopy(tool_schemas)
         self.graph = build_graph(self._model_node, self.tools.node)
         self._active, self._finished, self._failed = True, False, False
@@ -244,6 +246,14 @@ class VistaBrain(Brain):
                     public["error"] = {"code": "MOTION_BLOCKED", "message": "连续两帧已静止但实际未到达指定目标。此动作失败；下一步从回传的实测 TCP 重新规划，保持夹爪指令。", "can_retry": True}
                 if item["error"] and item["error"].get("code") == "HOLD_REQUIRED":
                     public["error"] = {"code": "HOLD_REQUIRED", "message": "新动作尚未施加。请先用 observe 等待相邻两帧稳定。下降受阻且已静止时可同手原朝向纯竖直退开。", "can_retry": True}
+                if self.mechanical_settle_ticks is not None:
+                    code = public["error"]["code"]
+                    if code in ("SETTLE_TIMEOUT", "HOLD_REQUIRED"):
+                        public["error"]["message"] = (
+                            f"上一动作仍在等待连续 {self.mechanical_settle_ticks} 拍到位且关节和夹爪稳定。"
+                            "请用 observe 继续持位，或重复同手原开闭爪指令。")
+                    elif code == "MOTION_BLOCKED":
+                        public["error"]["message"] = "机械臂已停稳但未到达目标。保持夹爪指令，从实测 TCP 重新规划。"
                 if (item["action"] == "close_gripper" and item["status"] == "failed"
                         and item["action_applied"] is True
                         and isinstance(item["error"], dict)
