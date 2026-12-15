@@ -1,0 +1,17 @@
+{
+  "default": "auto",
+  "gpu_default": "act",
+  "cpu_default": "act",
+  "sets": {
+    "act": {
+      "lift": "checkpoints/act_lift_ep40.pt",
+      "stack": "checkpoints/act_stack_ep25.pt",
+      "sort": "checkpoints/act_sort_ep09.pt"
+    },
+    "dp_cnn": {
+      "lift": "checkpoints/dp_cnn_lift_ep50.pt",
+      "stack": "checkpoints/dp_cnn_stack_ep25.pt",
+      "sort": "checkpoints/dp_cnn_sort_ep25.pt"
+    }
+  }
+}
