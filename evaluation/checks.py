@@ -4,6 +4,8 @@ from training.checkpoint import validate_checkpoint as validate_weights
 
 
 def validate_checkpoint(saved, task, seeds):
+    if saved["protocol"].get("domain", "sim") != "sim":
+        raise ValueError("Real checkpoints cannot run in the simulation protocol")
     cfg = validate_weights(saved)
     protocol = saved["protocol"]
     cameras, joints = sensors(task)

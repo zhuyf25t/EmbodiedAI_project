@@ -5,6 +5,8 @@ from pathlib import Path
 
 from brains.vista.file_lock import FileLock
 from contracts import CONTROL_HZ, SCENE_VERSION
+from demos.dataset import batch_path, datasets, is_real, reuse_split
+from demos.real_protocol import REAL, real_sensors
 from .checkpoint import inference_checkpoint, save_checkpoint
 from .files import atomic_json, read_json
 from .runtime import environment, timestamp, utc_now
@@ -53,20 +55,6 @@ def run_epoch(model, loader, device, optimizer=None, *, grad_clip=1.0, ema=None,
     return result
 
 
-def datasets(batch, task, cfg, *, frozen=None):
-    from demos.vista_hdf5 import Demonstrations
-    from demos.split import snapshot
-    split = frozen if frozen is not None else snapshot(batch, task)
-    if split["task"] != task or split["scene_version"] != SCENE_VERSION:
-        raise ValueError("Frozen snapshot has incompatible task or scene version")
-    seeds = [r["seed"] for r in split["train"] + split["validation"]]
-    if len(seeds) != len(set(seeds)):
-        raise ValueError("Duplicate seed in frozen episode split")
-    train = Demonstrations(batch, task, split["train"], cfg, stats=split.get("stats"))
-    validation = Demonstrations(batch, task, split["validation"], cfg, stats=train.stats)
-    return {**split, "stats": train.stats}, train, validation
-
-
 def train(args, device, on_checkpoint=None):
     import torch
     from torch.utils.data import DataLoader
@@ -81,22 +69,21 @@ def train(args, device, on_checkpoint=None):
     started = timestamp(device)
     started_utc = utc_now()
     hardware = environment(device)
-    batch = args.data
-    if batch.parent == Path(".") and not (batch / "manifest.json").is_file():
-        batch = Path("data") / batch
-    if batch.name == args.task and not (batch / "manifest.json").is_file():
-        batch = batch.parent
+    batch = batch_path(args.data, args.task)
     manifest = read_json(batch / "manifest.json")
-    if manifest.get("format") != "vista-batch-v1" or manifest.get("scene_version") != SCENE_VERSION:
-        raise ValueError("Expected a matching VISTA batch manifest")
+    real = is_real(manifest)
+    if args.recipe.get("domain", "sim") != ("real" if real else "sim"):
+        raise ValueError("Training recipe and dataset domains differ")
     out = Path("output") / args.policy / args.out / args.task
     if out.exists() and not args.resume:
         raise FileExistsError(f"Experiment already exists at {out}; use --resume or a new name")
-    cameras, joints = sensors(args.task)
+    cameras, joints = real_sensors(args.task) if real else sensors(args.task)
     options = dict(args.recipe["model"])
     config_class, policy_class = policy_classes(args.policy)
     options["image_hw"] = tuple(options["image_hw"])
     cfg = config_class(state_dim=len(joints), cameras=cameras, **options)
+    if real and cfg.n_obs_steps != 1:
+        raise ValueError("V2 receives only the current observation when requesting a chunk")
     schedule = args.recipe["training"]
     accum = schedule.get("grad_accum", 1)
     if type(accum) is not int or accum < 1:
@@ -107,20 +94,18 @@ def train(args, device, on_checkpoint=None):
     config = asdict(cfg)
     frozen = read_json(out / "training_data.json") if args.resume else None
     if args.split_from:
-        original = read_json(args.split_from)
-        frozen = {k: original[k] for k in ("batch", "task", "scene_version", "train", "validation")}
-        from demos.split import snapshot
-        current = snapshot(batch, args.task)
-        if sorted(frozen["train"] + frozen["validation"], key=lambda r: r["seed"]) != sorted(
-                current["train"] + current["validation"], key=lambda r: r["seed"]):
-            raise ValueError("Requested split does not match the exported episodes")
+        frozen = reuse_split(batch, args.task, read_json(args.split_from))
     if frozen is not None and frozen["batch"] != manifest["name"]:
         raise ValueError("Resume requires the original batch")
     split, train_set, val_set = datasets(batch, args.task, cfg, frozen=frozen)
-    protocol = dict(scene_version=SCENE_VERSION, task=args.task, cameras=list(cameras), joint_names=list(joints),
-                    fps=CONTROL_HZ, chunk_size=cfg.chunk_size, execution_horizon=horizon,
-                    validation_seeds=[r["seed"] for r in split["validation"]],
-                    best_by=policy_class.loss_rule)
+    protocol = dict(task=args.task, cameras=list(cameras), joint_names=list(joints),
+                    chunk_size=cfg.chunk_size, execution_horizon=horizon, best_by=policy_class.loss_rule)
+    if real:
+        protocol.update(**REAL, manifest_sha256=split["manifest_sha256"],
+                        validation_episodes=[r["episode_index"] for r in split["validation"]])
+    else:
+        protocol.update(scene_version=SCENE_VERSION, fps=CONTROL_HZ,
+                        validation_seeds=[r["seed"] for r in split["validation"]])
     plan = args.recipe.get("checkpoints", {"keep": ["last", "best_loss"], "every": 5})
     keep = plan["keep"]
     interval = plan.get("every")

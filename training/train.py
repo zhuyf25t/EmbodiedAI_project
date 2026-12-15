@@ -1,10 +1,11 @@
-"""Train an imitation policy on successful VISTA demonstrations."""
+"""Train on VISTA simulations or normalized LeRobot demonstrations."""
 import argparse
 from pathlib import Path
 
 import yaml
 
 from collection.batch import batch_name
+from demos.dataset import batch_path, is_real
 from .files import read_json
 from .trainer import train
 from policies.registry import POLICIES
@@ -26,7 +27,11 @@ def parse_args(argv=None):
     parser.add_argument("--workers", type=int, default=2, help="HDF5/image loader processes per split")
     parser.add_argument("--resume", action="store_true", help="Continue the saved split and weights")
     early, _ = parser.parse_known_args(argv)
-    config_path = early.config or Path(__file__).resolve().parents[1] / "configs" / f"{early.policy}.yaml"
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    manifest = batch_path(early.data or Path("data") / early.out, early.task) / "manifest.json"
+    if early.config is None and manifest.is_file() and is_real(read_json(manifest)):
+        configs = configs / "real"
+    config_path = early.config or configs / f"{early.policy}.yaml"
     previous = Path("output") / early.policy / early.out / early.task / "recipe.json"
     if early.resume and early.config is None and previous.is_file():
         config_path = previous

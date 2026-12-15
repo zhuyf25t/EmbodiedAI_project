@@ -1,0 +1,4 @@
+# Initial candidates. Pin a different checkpoint per task after offline comparison.
+lift:  {policy: act, checkpoint: best_loss.pt}
+stack: {policy: diffusion_cnn, checkpoint: best_loss.pt}
+sort:  {policy: diffusion_cnn, checkpoint: best_loss.pt}

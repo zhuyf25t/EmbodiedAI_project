@@ -1,5 +1,7 @@
 # SO-101 · MuJoCo · VISTA 示范采集与多策略训练
 
+Track 1 真机流程见 [30 Hz 数据、训练、离线检查和 V2 控制台](docs/real_robot.md)。真机示范放在 `data/run02`，下文的 MuJoCo 和 VISTA 流程仍使用 10 Hz。
+
 VISTA 支持四个采集任务，分别是右臂抬红块（Lift）、右臂把红块叠到绿块上（Stack）、双臂分拣（Sort）和双臂卡口装配（KeyLock）。四个任务共用一张桌子、两台 SO-101 和一套 10 Hz 控制接口。VISTA 根据相机画面和手臂状态操作，采集器保存每拍的观测与关节目标，并把成功示范导出为 HDF5。前三项任务支持 ACT 和 Diffusion Policy 的独立训练与评估。
 
 已有 VISTA 批次可直接从 `data/<批次名>/` 读取。`demos/` 负责准备训练样本，`policies/` 定义策略，`training/` 负责训练，`evaluation/` 在 MuJoCo 中做闭环评估。可用的策略名为 `act`、`diffusion_cnn` 和 `diffusion_transformer`。
