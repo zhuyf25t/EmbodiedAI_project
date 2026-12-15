@@ -24,6 +24,7 @@ _WARMED_KEYS: set[tuple[str, str]] = set()
 @dataclass
 class DummyPolicyConfig:
     policy_type: str = "single_arm"
+    policy_set: str | None = None
 
 
 def _resolve_device() -> torch.device:
@@ -37,12 +38,12 @@ def _resolve_device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def _load_checkpoints_map(device: torch.device) -> dict[str, str]:
+def _load_checkpoints_map(device: torch.device, policy_set: str | None = None) -> dict[str, str]:
     custom = os.environ.get("TRACK1_CHECKPOINTS_JSON", "").strip()
     cfg_path = Path(custom) if custom else (BUNDLE_DIR / "checkpoints.json")
     data = json.loads(cfg_path.read_text(encoding="utf-8"))
     if "sets" in data:
-        req_set = os.environ.get("TRACK1_POLICY_SET", data.get("default", "auto")).strip()
+        req_set = (policy_set or os.environ.get("TRACK1_POLICY_SET", "") or data.get("default", "auto")).strip()
         if req_set == "auto":
             if device.type == "cuda":
                 set_name = data.get("gpu_default", "dp_cnn")
@@ -51,7 +52,7 @@ def _load_checkpoints_map(device: torch.device) -> dict[str, str]:
         else:
             set_name = req_set
         if set_name not in data["sets"]:
-            raise KeyError(f"Unknown TRACK1_POLICY_SET={set_name!r}. Available: {list(data[sets])}")
+            raise KeyError(f"Unknown TRACK1_POLICY_SET={set_name!r}. Available: {list(data['sets'])}")
         mapping = data["sets"][set_name]
     else:
         mapping = data
@@ -77,8 +78,8 @@ def _infer_task(prompt: str, policy_type: str) -> str:
     raise ValueError(f"Cannot infer Track 1 task from prompt={prompt!r} (policy_type={policy_type!r})")
 
 
-def _get_model(task: str, device: torch.device) -> tuple[torch.nn.Module, dict]:
-    ckpt_map = _load_checkpoints_map(device)
+def _get_model(task: str, device: torch.device, policy_set: str | None = None) -> tuple[torch.nn.Module, dict]:
+    ckpt_map = _load_checkpoints_map(device, policy_set=policy_set)
     if task not in ckpt_map:
         raise KeyError(f"Task {task!r} missing from checkpoints config: {list(ckpt_map)}")
     ckpt_path = ckpt_map[task]
@@ -130,11 +131,11 @@ class DummyPolicy:
         self.normalized = True
         self.scales = None
         self._last_target: np.ndarray | None = None
-        ckpt_map = _load_checkpoints_map(self.device)
+        ckpt_map = _load_checkpoints_map(self.device, policy_set=config.policy_set)
         preload_tasks = ("sort",) if config.policy_type == "dual_arm" else ("lift", "stack")
         for task in preload_tasks:
             if task in ckpt_map and Path(ckpt_map[task]).is_file():
-                _get_model(task, self.device)
+                _get_model(task, self.device, policy_set=config.policy_set)
 
     def reset(self):
         self._last_target = None
@@ -165,7 +166,7 @@ class DummyPolicy:
 
     def get_action(self, observation: dict) -> np.ndarray:
         task = _infer_task(observation.get("prompt", ""), self.config.policy_type)
-        model, protocol = _get_model(task, self.device)
+        model, protocol = _get_model(task, self.device, policy_set=self.config.policy_set)
         cfg = model.cfg
 
         state_dict = observation["state"]

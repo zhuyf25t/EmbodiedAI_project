@@ -1,9 +1,14 @@
 {
   "default": "auto",
-  "gpu_default": "act",
-  "cpu_default": "act",
+  "gpu_default": "act_ep100",
+  "cpu_default": "act_ep100",
   "sets": {
-    "act": {
+    "act_ep100": {
+      "lift": "checkpoints/act_lift_ep100.pt",
+      "stack": "checkpoints/act_stack_ep100.pt",
+      "sort": "checkpoints/act_sort_ep100.pt"
+    },
+    "act_ours": {
       "lift": "checkpoints/act_lift_ep40.pt",
       "stack": "checkpoints/act_stack_ep25.pt",
       "sort": "checkpoints/act_sort_ep09.pt"
